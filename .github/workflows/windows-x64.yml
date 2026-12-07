@@ -26,7 +26,7 @@ jobs:
           msbuild http_server.vcxproj /m /p:Configuration=Release /p:Platform=x64 || exit /b 1
           popd
           for %%s in (auth_windows http_server_request_test http_server_secret_test http_server_replay_test) do (
-            cl /nologo /TC tests\%%s.c /Fe:"%RUNNER_TEMP%\%%s.exe" /Fo:"%RUNNER_TEMP%\%%s.obj" user32.lib advapi32.lib || exit /b 1
+            cl /nologo /TC tests\%%s.c /Fe:"%RUNNER_TEMP%\%%s.exe" /Fo:"%RUNNER_TEMP%\%%s.obj" /link user32.lib advapi32.lib || exit /b 1
             "%RUNNER_TEMP%\%%s.exe" || exit /b 1
           )
 

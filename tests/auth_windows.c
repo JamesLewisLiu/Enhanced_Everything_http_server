@@ -1,6 +1,6 @@
 /*
  * In an x64 Visual Studio developer command prompt at the repository root:
- *   cl /nologo /W4 /TC tests\auth_windows.c /Fe:auth_windows.exe advapi32.lib
+ *   cl /nologo /W4 /TC tests\auth_windows.c /Fe:auth_windows.exe /link advapi32.lib
  *   auth_windows.exe
  * Requires Windows 10 or later. Only the wall and monotonic clocks are replaced.
  */

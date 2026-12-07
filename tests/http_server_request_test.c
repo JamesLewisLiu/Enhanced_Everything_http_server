@@ -1,5 +1,5 @@
 /* x64 Visual Studio developer prompt from the repository root:
- * cl /nologo /TC tests\http_server_request_test.c user32.lib advapi32.lib && http_server_request_test.exe
+ * cl /nologo /TC tests\http_server_request_test.c /link user32.lib advapi32.lib && http_server_request_test.exe
  * The test feeds in-memory HTTP/1.0 requests through the plugin receive callback.
  */
 #define WIN32_LEAN_AND_MEAN
