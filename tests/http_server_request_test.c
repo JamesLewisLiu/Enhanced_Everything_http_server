@@ -21,9 +21,27 @@ static void test_file_time(FILETIME *time)
 	time->dwHighDateTime = ticks.HighPart;
 }
 
+/* Hold a real registry flush so we can exercise disconnects and policy changes
+ * while a durable claim is in progress. Never allow this call on the UI thread. */
+static DWORD ui_thread;
+static HANDLE flush_started;
+static HANDLE finish_flush;
+static LSTATUS WINAPI test_flush_key(HKEY key)
+{
+	if (GetCurrentThreadId() == ui_thread) return ERROR_INVALID_THREAD_ID;
+	if (flush_started)
+	{
+		SetEvent(flush_started);
+		if (WaitForSingleObject(finish_flush,5000) != WAIT_OBJECT_0) return ERROR_TIMEOUT;
+	}
+	return RegFlushKey(key);
+}
+
+#define RegFlushKey test_flush_key
 #define GetSystemTimeAsFileTime test_file_time
 #include "../src/http_server.c"
 #undef GetSystemTimeAsFileTime
+#undef RegFlushKey
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr,"Line %d: %s\n",__LINE__,#expr); exit(1); } } while (0)
 typedef everything_plugin_utf8_buf_t buffer_t;
@@ -104,7 +122,15 @@ static const utf8 * WINAPI label(int id) { (void)id; return (const utf8 *)"Every
 
 static void setup(void)
 {
+	WNDCLASSW window_class = {0};
+	ui_thread = GetCurrentThreadId();
+	window_class.lpfnWndProc = http_server_window_proc;
+	window_class.hInstance = GetModuleHandleW(NULL);
+	window_class.lpszClassName = L"EverythingHttpRequestTest";
+	CHECK(RegisterClassW(&window_class));
 	_http_server=&server;
+	server.hwnd = CreateWindowExW(0,window_class.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,NULL,window_class.hInstance,NULL);
+	CHECK(server.hwnd);
 	memcpy(server.strings,http_server_strings,sizeof(server.strings));
 	http_server_logging_enabled=0;
 	http_server_header=http_server_home=http_server_default_page=http_server_ip_whitelist=(utf8 *)"";
@@ -155,22 +181,45 @@ static void collect_response(http_server_client_t *client,const char *status)
 	CHECK(!strncmp(response,status,strlen(status)));
 }
 
-static void request_from(unsigned int host,const char *headers,const char *status)
+static void start_request(http_server_client_t *client,unsigned int host,const char *headers)
 {
-	http_server_client_t client = {0};
-	SOCKADDR_IN *peer = (SOCKADDR_IN *)&client.peer;
+	SOCKADDR_IN *peer = (SOCKADDR_IN *)&client->peer;
 	char address[16];
-
+	client->data_file = INVALID_HANDLE_VALUE;
+	client->socket_handle = EVERYTHING_PLUGIN_OS_WINSOCK_INVALID_SOCKET;
 	snprintf(address,sizeof(address),"192.0.2.%u",host);
 	peer->sin_family = AF_INET;
 	CHECK(http_server_inet_pton(AF_INET,address,&peer->sin_addr) == 1);
 	input = "GET /file.gif HTTP/1.0\r\n";
-	CHECK(http_server_client_update_recv(&client));
-	CHECK(!client.got_header);
+	CHECK(http_server_client_update_recv(client));
+	CHECK(!client->got_header);
 	input = headers;
-	CHECK(http_server_client_update_recv(&client));
-	CHECK(client.got_header && !client.authorization && !client.header_buffer);
-	CHECK(!client.session_cookie[0] && !client.new_session_cookie[0]);
+	CHECK(http_server_client_update_recv(client));
+	CHECK(client->got_header && !client->authorization && !client->header_buffer);
+	CHECK(!client->session_cookie[0] && !client->new_session_cookie[0]);
+}
+
+static void finish_auth_jobs(void)
+{
+	DWORD started = GetTickCount();
+	while (server.auth_timer)
+	{
+		MSG message;
+		if (PeekMessageW(&message,server.hwnd,WM_TIMER,WM_TIMER,PM_REMOVE)) DispatchMessageW(&message);
+		else Sleep(1);
+		CHECK(GetTickCount()-started < 7000);
+	}
+}
+
+static void request_from(unsigned int host,const char *headers,const char *status)
+{
+	http_server_client_t client = {0};
+	start_request(&client,host,headers);
+	if (!client.send_chunk_start)
+	{
+		CHECK(server.auth_timer);
+		finish_auth_jobs();
+	}
 	collect_response(&client,status);
 	free(client.get);
 }
@@ -178,6 +227,56 @@ static void request_from(unsigned int host,const char *headers,const char *statu
 static void request(const char *headers,const char *status)
 {
 	request_from(5,headers,status);
+}
+
+static void test_deferred_claims(void)
+{
+	const char *valid = "Authorization: Basic YWxpY2U6MDA1OTI0\r\n\r\n";
+	http_server_client_t *clients[HTTP_SERVER_AUTH_JOBS];
+	http_server_bcrypt_hash_t hash = http_server_bcrypt_hash;
+	size_t i;
+
+	test_seconds = 1234567890;
+	http_server_bcrypt_hash = NULL;
+	request(valid,"HTTP/1.0 503 ");
+	CHECK(!http_server_account_limit.failures);
+	http_server_bcrypt_hash = hash;
+
+	flush_started = CreateEventW(NULL,TRUE,FALSE,NULL);
+	finish_flush = CreateEventW(NULL,TRUE,FALSE,NULL);
+	CHECK(flush_started && finish_flush);
+	for (i=0; i<HTTP_SERVER_AUTH_JOBS; i++)
+	{
+		clients[i] = calloc(1,sizeof(*clients[i]));
+		CHECK(clients[i]);
+		start_request(clients[i],5,valid);
+		CHECK(!clients[i]->send_chunk_start && !clients[i]->send_shutdown);
+	}
+	CHECK(WaitForSingleObject(flush_started,2000) == WAIT_OBJECT_0);
+	request(valid,"HTTP/1.0 503 ");
+	CHECK(!http_server_account_limit.failures);
+	/* A disconnected client can be freed immediately, even mid-flush. */
+	http_server_client_destroy(clients[0]);
+	http_server_sessions_reset();
+	SetEvent(finish_flush);
+	finish_auth_jobs();
+	for (i=1; i<HTTP_SERVER_AUTH_JOBS; i++)
+	{
+		collect_response(clients[i],"HTTP/1.0 401 ");
+		CHECK(!strstr(response,"Set-Cookie:"));
+		http_server_client_destroy(clients[i]);
+	}
+	CHECK(!http_server_account_limit.failures);
+	for (i=0; i<sizeof(http_server_sessions)/sizeof(http_server_sessions[0]); i++)
+		CHECK(!http_server_sessions[i].reserved && !http_server_sessions[i].expires);
+	CloseHandle(flush_started);
+	CloseHandle(finish_flush);
+	flush_started = finish_flush = NULL;
+
+	/* The committed code stays consumed even though policy revocation discarded its response. */
+	request(valid,"HTTP/1.0 401 ");
+	CHECK(http_server_account_limit.failures == 1);
+	http_server_sessions_reset();
 }
 
 static void test_cache_controls(void)
@@ -270,6 +369,8 @@ int main(void)
 	http_server_sessions_reset();
 	request(cookies,"HTTP/1.0 401 ");
 
+	test_deferred_claims();
+
 	/* The RFC 6238 SHA-1 value at this step is 69279037 (six digits: 279037). */
 	test_seconds = 2000000000;
 	http_server_secure_cookies = 1;
@@ -297,6 +398,8 @@ int main(void)
 	http_server_totp_enabled=0;
 	request("Authorization: Basic YWxpY2U6c2F2ZWQ=\r\n\r\n","HTTP/1.0 200 ");
 	test_cache_controls();
+	finish_auth_jobs();
+	DestroyWindow(server.hwnd);
 	http_server_auth_kill();
 	RegDeleteKeyW(HKEY_CURRENT_USER,test_replay_registry);
 	puts("HTTP authentication request checks passed.");

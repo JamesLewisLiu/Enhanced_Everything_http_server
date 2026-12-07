@@ -91,6 +91,7 @@ enum
 	HTTP_SERVER_PLUGIN_ID_TOTP_CODE_STATIC,
 	HTTP_SERVER_PLUGIN_ID_TOTP_CODE_EDITBOX,
 	HTTP_SERVER_PLUGIN_ID_SECURE_COOKIES_TICKBOX,
+	HTTP_SERVER_PLUGIN_ID_AUTH_NOTICE,
 };
 
 #define HTTP_SERVER_RESET_SEED_PROPERTY L"Everything.HTTPServer.ResetSeed"
@@ -258,6 +259,7 @@ typedef struct http_server_s
 	http_server_client_t *client_last;
 
 	HWND hwnd;
+	UINT_PTR auth_timer;
 
 	http_server_listen_t *listen_start;
 	http_server_listen_t *listen_last;
@@ -334,6 +336,9 @@ static void http_server_send_date(http_server_client_t *c,EVERYTHING_PLUGIN_QWOR
 static http_server_client_t *http_server_client_create(EVERYTHING_PLUGIN_OS_WINSOCK_SOCKET client_socket,const SOCKADDR_STORAGE *peer);
 static void http_server_client_destroy(http_server_client_t *c);
 static void http_server_release_headers(http_server_client_t *c);
+static void http_server_detach_auth(http_server_client_t *c);
+static void http_server_poll_auth_jobs(int unloading);
+static void http_server_serve_request(http_server_client_t *c);
 static void http_server_search(http_server_client_t *c);
 static int http_server_send_resource(http_server_client_t *c,const everything_plugin_utf8_t *filename);
 static int http_server_send_file2(http_server_client_t *c,const everything_plugin_utf8_t *filename,int iscache);
@@ -392,6 +397,8 @@ static int http_server_apply_settings(void);
 static void http_server_update_options_page(HWND page_hwnd);
 static int http_server_validate_totp_options(HWND page_hwnd);
 static int http_server_save_auth_options(HWND page_hwnd,int server_enabled);
+static const WCHAR *http_server_auth_notice(void);
+static void http_server_refresh_auth_notice(void);
 static void http_server_create_checkbox(everything_plugin_load_options_page_t *load_options_page,int id,DWORD extra_style,int text_localization_id,int tooltip_EVERYTHING_PLUGIN_LOCALIZATION_id,int checked);
 static void http_server_create_static(everything_plugin_load_options_page_t *load_options_page,int id,int text_localization_id);
 static void http_server_create_edit(everything_plugin_load_options_page_t *load_options_page,int id,int tooltip_EVERYTHING_PLUGIN_LOCALIZATION_id,const everything_plugin_utf8_t *text);
@@ -409,6 +416,24 @@ static const everything_plugin_property_t *http_server_get_property_from_sort(in
 // static vars
 static http_server_t *_http_server = 0;
 
+/* Replay workers own a private copy of the key block and time snapshots. Client pointers,
+ * handles and session reservations are exclusively owned by the window thread. */
+typedef struct
+{
+	unsigned char block[HTTP_SERVER_TOTP_KEY_MAX];
+	unsigned int key_length;
+	ULONGLONG matched_step;
+	ULONGLONG current_step;
+	ULONGLONG migration_floor;
+	ULONGLONG generation;
+	http_server_session_t *session;
+	http_server_client_t *client;
+	HANDLE thread;
+} http_server_auth_job_t;
+
+#define HTTP_SERVER_AUTH_JOBS 4
+static http_server_auth_job_t http_server_auth_jobs[HTTP_SERVER_AUTH_JOBS];
+
 // HTTP server
 static int http_server_enabled = 0;
 static everything_plugin_utf8_t *http_server_title_format = NULL;
@@ -418,6 +443,7 @@ static everything_plugin_utf8_t *http_server_password = NULL;
 static everything_plugin_utf8_t *http_server_ip_whitelist = NULL;
 static everything_plugin_utf8_t *http_server_totp_secret = NULL;
 static int http_server_totp_enabled = 0;
+static HWND http_server_notice_hwnd;
 static int http_server_secure_cookies = 0;
 static everything_plugin_utf8_t *http_server_home = NULL;
 static everything_plugin_utf8_t *http_server_default_page = NULL;
@@ -1174,6 +1200,7 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 			return (void *)1;
 			
 		case EVERYTHING_PLUGIN_PM_KILL:
+			http_server_poll_auth_jobs(1); /* All worker code must finish before the DLL unloads. */
 		
 			everything_plugin_mem_free(http_server_title_format);
 			everything_plugin_mem_free(http_server_username);
@@ -1181,6 +1208,7 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 			everything_plugin_mem_free(http_server_ip_whitelist);
 			http_server_free_secret(http_server_totp_secret);
 			http_server_free_secret(http_server_stored_seed);
+			http_server_notice_hwnd = NULL;
 			http_server_seed_needs_migration = 0;
 			http_server_cookie_name[0] = 0;
 			http_server_auth_kill();
@@ -1201,6 +1229,8 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 			http_server_port = everything_plugin_get_setting_int(data,(const everything_plugin_utf8_t *)"port",http_server_port);
 			http_server_username = everything_plugin_get_setting_string(data,(const everything_plugin_utf8_t *)"username",http_server_username);
 			http_server_password = everything_plugin_get_setting_string(data,(const everything_plugin_utf8_t *)"password",http_server_password);
+			/* A later PM_START may supply settings without an allowlist. */
+			http_server_ip_whitelist = everything_plugin_utf8_string_realloc_utf8_string(http_server_ip_whitelist,(const everything_plugin_utf8_t *)"");
 			http_server_ip_whitelist = everything_plugin_get_setting_string(data,(const everything_plugin_utf8_t *)"ip_whitelist",http_server_ip_whitelist);
 			http_server_load_seed(data);
 			http_server_totp_enabled = everything_plugin_get_setting_int(data,(const everything_plugin_utf8_t *)"totp_enabled",0) != 0;
@@ -1299,6 +1329,8 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 				http_server_create_checkbox(data,HTTP_SERVER_PLUGIN_ID_ALLOW_FILE_DOWNLOAD_TICKBOX,WS_GROUP,EVERYTHING_PLUGIN_LOCALIZATION_HTTP_SERVER_ALLOW_FILE_DOWNLOAD,EVERYTHING_PLUGIN_LOCALIZATION_HTTP_SERVER_ALLOW_FILE_DOWNLOAD_HELP,http_server_allow_file_download);
 				http_server_create_button(data,HTTP_SERVER_PLUGIN_ID_RESTORE_DEFAULTS,WS_GROUP,EVERYTHING_PLUGIN_LOCALIZATION_HTTP_SERVER_RESTORE_DEFAULTS,EVERYTHING_PLUGIN_LOCALIZATION_HTTP_SERVER_RESTORE_DEFAULTS_HELP);
 				
+				http_server_notice_hwnd = everything_plugin_os_create_static(page_hwnd,HTTP_SERVER_PLUGIN_ID_AUTH_NOTICE,SS_LEFT|WS_GROUP,(const everything_plugin_utf8_t *)"");
+				http_server_refresh_auth_notice();
 				http_server_update_options_page(page_hwnd);
 			}
 			
@@ -1352,8 +1384,8 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 			everything_plugin_set_setting_string(data,(const everything_plugin_utf8_t *)"username",http_server_username);
 			everything_plugin_set_setting_string(data,(const everything_plugin_utf8_t *)"password",http_server_password);
 			everything_plugin_set_setting_string(data,(const everything_plugin_utf8_t *)"ip_whitelist",http_server_ip_whitelist);
-			http_server_migrate_seed();
-			everything_plugin_set_setting_string(data,(const everything_plugin_utf8_t *)"totp_secret",http_server_stored_seed);
+			everything_plugin_set_setting_string(data,(const everything_plugin_utf8_t *)"totp_secret",http_server_seed_for_settings());
+			http_server_refresh_auth_notice();
 			everything_plugin_set_setting_int(data,(const everything_plugin_utf8_t *)"totp_enabled",http_server_totp_enabled);
 			everything_plugin_set_setting_int(data,(const everything_plugin_utf8_t *)"secure_cookies",http_server_secure_cookies);
 			everything_plugin_set_setting_string(data,(const everything_plugin_utf8_t *)"home",http_server_home);
@@ -1382,6 +1414,10 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 			((everything_plugin_get_options_page_minmax_t *)data)->wide = 44 + everything_plugin_os_expand_dialog_text_logical_wide_no_prefix(
 				((everything_plugin_get_options_page_minmax_t *)data)->page_hwnd,HTTP_SERVER_SECURE_COOKIE_LABEL,156);
 			((everything_plugin_get_options_page_minmax_t *)data)->high = 392 + 3 * (EVERYTHING_PLUGIN_OS_DLG_EDIT_HIGH + EVERYTHING_PLUGIN_OS_DLG_SEPARATOR) + EVERYTHING_PLUGIN_OS_DLG_CHECKBOX_HIGH + EVERYTHING_PLUGIN_OS_DLG_SEPARATOR;
+			if (http_server_auth_notice())
+			{
+				((everything_plugin_get_options_page_minmax_t *)data)->high += 3 * EVERYTHING_PLUGIN_OS_DLG_STATIC_HIGH + EVERYTHING_PLUGIN_OS_DLG_SEPARATOR;
+			}
 			return (void *)1;
 			
 		case EVERYTHING_PLUGIN_PM_SIZE_OPTIONS_PAGE:
@@ -1500,6 +1536,8 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 				everything_plugin_os_set_dlg_rect(page_hwnd,HTTP_SERVER_PLUGIN_ID_ALLOW_FILE_DOWNLOAD_TICKBOX,x,y,wide,EVERYTHING_PLUGIN_OS_DLG_CHECKBOX_HIGH);
 				y += EVERYTHING_PLUGIN_OS_DLG_CHECKBOX_HIGH + 12;
 				
+				everything_plugin_os_set_dlg_rect(page_hwnd,HTTP_SERVER_PLUGIN_ID_AUTH_NOTICE,x,y,wide,3 * EVERYTHING_PLUGIN_OS_DLG_STATIC_HIGH);
+
 				// restore defaults
 				button_wide = 75 - 24;
 				button_wide = http_server_expand_min_wide(page_hwnd,EVERYTHING_PLUGIN_LOCALIZATION_HTTP_SERVER_RESTORE_DEFAULTS,button_wide);
@@ -1520,6 +1558,7 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 				switch(((everything_plugin_options_page_proc_t *)data)->msg)
 				{
 					case WM_DESTROY:
+						if (http_server_notice_hwnd == GetDlgItem(page_hwnd,HTTP_SERVER_PLUGIN_ID_AUTH_NOTICE)) http_server_notice_hwnd = NULL;
 						RemovePropW(page_hwnd,HTTP_SERVER_RESET_SEED_PROPERTY);
 						break;
 
@@ -1774,6 +1813,7 @@ http_server_client_t *http_server_client_create(EVERYTHING_PLUGIN_OS_WINSOCK_SOC
 // remove the client
 void http_server_client_destroy(http_server_client_t *c)
 {
+	http_server_detach_auth(c);
 	if (c->prev)
 	{
 		c->prev->next = c->next;
@@ -2861,56 +2901,158 @@ static int http_server_check_authorization(const everything_plugin_utf8_t *base6
 	}
 
 	if (!got_colon || (symbols % 4 == 1) || pending || (padding && (symbols + padding) % 4)) return 0;
-	if (http_server_totp_enabled) return digits == 6 && http_server_totp_match(http_server_totp_secret,otp,step);
+	if (http_server_totp_enabled) return digits == 6 ? http_server_totp_match(http_server_totp_secret,otp,step) : 0;
 	return !*password && !mismatch;
 }
 
-/* Return the HTTP status to send on failure. Authentication runs once per GET. */
+static DWORD WINAPI http_server_claim_login(void *context)
+{
+	http_server_auth_job_t *job = context;
+	int result = http_server_claim_totp_block(job->block,job->key_length,job->matched_step,job->current_step,job->migration_floor);
+	SecureZeroMemory(job->block,sizeof(job->block));
+	return (DWORD)result;
+}
+
+static void http_server_detach_auth(http_server_client_t *c)
+{
+	size_t i;
+	for (i = 0; i < HTTP_SERVER_AUTH_JOBS; i++)
+	{
+		http_server_auth_job_t *job = &http_server_auth_jobs[i];
+		if (job->client != c) continue;
+		if (job->generation == http_server_session_generation)
+			SecureZeroMemory(job->session,sizeof(*job->session));
+		job->client = NULL;
+		job->session = NULL;
+	}
+}
+
+/* A successfully started claim defers the response. The worker never calls
+ * into the host, posts to a closing window, or dereferences the client. */
+static int http_server_begin_login(http_server_client_t *c,ULONGLONG step)
+{
+	size_t i;
+	/* Also reap workers detached by an earlier server instance. */
+	if (!_http_server->auth_timer)
+		_http_server->auth_timer = SetTimer(_http_server->hwnd,1,50,NULL);
+	if (!_http_server->auth_timer) return -1;
+	for (i = 0; i < HTTP_SERVER_AUTH_JOBS; i++)
+	{
+		http_server_auth_job_t *job = &http_server_auth_jobs[i];
+		int prepared;
+		if (job->thread) continue;
+		prepared = http_server_session_prepare(&c->peer,step,&job->session);
+		if (prepared != 1) return prepared;
+		job->matched_step = step;
+		job->current_step = http_server_highest_wall_step;
+		job->migration_floor = http_server_migration_floor;
+		job->generation = http_server_session_generation;
+		job->client = c;
+		SecureZeroMemory(job->block,sizeof(job->block));
+		job->key_length = http_server_totp_key(http_server_totp_secret,job->block);
+		if (job->key_length)
+			job->thread = CreateThread(NULL,0,http_server_claim_login,job,0,NULL);
+		if (job->thread) return 1;
+		http_server_detach_auth(c);
+		SecureZeroMemory(job,sizeof(*job));
+		return -1;
+	}
+	return -1;
+}
+
+/* Map replay, clock and infrastructure outcomes without charging a failed
+ * login for an unavailable registry, clock or cryptographic provider. */
+static int http_server_auth_failure(http_server_client_t *c,int result,int matched_username,const everything_plugin_utf8_t **reason)
+{
+	if (result < 0)
+	{
+		*reason = (const everything_plugin_utf8_t *)(result == -2 ?
+			"TOTP login paused: check the server clock" : "TOTP session unavailable");
+		return 503;
+	}
+	if (!http_server_login_failed(&c->peer,matched_username))
+	{
+		*reason = (const everything_plugin_utf8_t *)"Too Many Requests";
+		return 429;
+	}
+	*reason = (const everything_plugin_utf8_t *)"Unauthorized";
+	return 401;
+}
+
+static void http_server_poll_auth_jobs(int unloading)
+{
+	size_t i;
+	for (i = 0; i < HTTP_SERVER_AUTH_JOBS; i++)
+	{
+		http_server_auth_job_t *job = &http_server_auth_jobs[i];
+		http_server_client_t *c;
+		DWORD result;
+		if (!job->thread) continue;
+		if (WaitForSingleObject(job->thread,unloading ? INFINITE : 0) != WAIT_OBJECT_0) continue;
+		if (!GetExitCodeThread(job->thread,&result)) result = (DWORD)-1;
+		CloseHandle(job->thread);
+		job->thread = NULL;
+		c = job->client;
+		if (c && !unloading)
+		{
+			const everything_plugin_utf8_t *reason = (const everything_plugin_utf8_t *)"Unauthorized";
+			int status = 401;
+			if (job->generation == http_server_session_generation)
+			{
+				int issued = (int)result;
+				if (issued == 1)
+					issued = http_server_session_publish(job->session,job->matched_step,c->new_session_cookie);
+				if (issued == 1) status = 200;
+				else
+				{
+					SecureZeroMemory(job->session,sizeof(*job->session));
+					status = http_server_auth_failure(c,issued,1,&reason);
+				}
+			}
+			SecureZeroMemory(job,sizeof(*job));
+			if (status == 200) http_server_serve_request(c);
+			else http_server_error(c,status,reason);
+		}
+		else SecureZeroMemory(job,sizeof(*job));
+	}
+	for (i = 0; i < HTTP_SERVER_AUTH_JOBS; i++)
+		if (http_server_auth_jobs[i].thread) return;
+	if (_http_server && _http_server->auth_timer)
+	{
+		KillTimer(_http_server->hwnd,_http_server->auth_timer);
+		_http_server->auth_timer = 0;
+	}
+}
+
+/* Return zero for a pending durable claim, or the HTTP status for this GET. */
 static int http_server_authenticate(http_server_client_t *c,const everything_plugin_utf8_t **reason)
 {
 	ULONGLONG step = 0;
 	int matched_username = 0;
-	int issued;
+	int result;
 
 	*reason = (const everything_plugin_utf8_t *)"Unauthorized";
 	if (!http_server_totp_enabled && !*http_server_username && !*http_server_password) return 200;
 	if ((http_server_totp_enabled || (*http_server_username && *http_server_password)) &&
 		http_server_ip_allowlist(http_server_ip_whitelist,&c->peer)) return 200;
-
 	if (!http_server_totp_enabled)
-	{
 		return http_server_check_authorization(c->authorization,&step,&matched_username) ? 200 : 401;
-	}
 	if (http_server_session_valid(&c->peer,c->session_cookie)) return 200;
 	if (!c->authorization) return 401;
 	if (http_server_login_clock_rollback())
-	{
-		*reason = (const everything_plugin_utf8_t *)"TOTP login paused: check the server clock";
-		return 503;
-	}
+		return http_server_auth_failure(c,-2,0,reason);
 	if (!http_server_login_allowed(&c->peer))
 	{
 		*reason = (const everything_plugin_utf8_t *)"Too Many Requests";
 		return 429;
 	}
-	if (http_server_check_authorization(c->authorization,&step,&matched_username))
+	result = http_server_check_authorization(c->authorization,&step,&matched_username);
+	if (result == 1)
 	{
-		if (!http_server_init_cookie_name())
-		{
-			*reason = (const everything_plugin_utf8_t *)"TOTP session unavailable";
-			return 503;
-		}
-		issued = http_server_session_issue(&c->peer,http_server_totp_secret,step,c->new_session_cookie);
-		if (issued == 1) return 200;
-		if (issued < 0)
-		{
-			*reason = (const everything_plugin_utf8_t *)(issued == -2 ?
-				"TOTP login paused: check the server clock" : "TOTP session unavailable");
-			return 503;
-		}
+		result = http_server_init_cookie_name() ? http_server_begin_login(c,step) : -1;
+		if (result == 1) return 0;
 	}
-	http_server_login_failed(&c->peer,matched_username);
-	return 401;
+	return http_server_auth_failure(c,result,matched_username,reason);
 }
 
 static void http_server_read_cookie(http_server_client_t *c,const char *p)
@@ -3055,341 +3197,340 @@ everything_plugin_debug_printf("content range start: %I64u, size: %I64u\n",c->co
 				int status = http_server_authenticate(c,&reason);
 				http_server_log(c,(const everything_plugin_utf8_t *)"GET %s\r\n",c->get);
 
-				if (status != 200)
-				{
-					http_server_error(c,status,reason);
-				}
-				else
-				{
-					uintptr_t count_specified;
-					everything_plugin_utf8_t *p;
-					everything_plugin_utf8_t *filename;
-					
-					count_specified = 0;
-					
-					p = c->get + 1;
-					filename = p;
-					
-					while(*p)
-					{
-						if (*p == '#')
-						{
-							break;
-						}
-						else
-						if (*p == '?')
-						{
-							// skip ? and terminate last value
-							*p++ = 0;
-						
-							while(*p)
-							{
-								everything_plugin_utf8_t *key;
-								everything_plugin_utf8_t *value;
-								
-								key = p;
-								
-								while(*p)
-								{
-									if (*p == '#')
-									{
-										break;
-									}
-									else
-									if (*p == '=')
-									{
-										*p++ = 0;
-										
-										value = p;
-										
-										while(*p)
-										{
-											if (*p == '#') 
-											{
-												break;
-											}
-											else
-											if (*p == '&') 
-											{
-												*p++ = 0;
-												
-												break;
-											}
-											else
-											if (*p == '+')
-											{
-												// treat any + after the ? as a space.
-												*p = ' ';
-											}
-											
-											p++;
-										}
-										
-										// p path, i case, r regex, m diacritics, w wholeword
-										
-										if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"s") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"q") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"search") == 0))
-										{
-											everything_plugin_utf8_buf_t search_cbuf;
-											
-											everything_plugin_utf8_buf_init(&search_cbuf);
-											
-											everything_plugin_utf8_buf_copy_utf8_string(&search_cbuf,value);
-											
-
-											// convert + to white space
-											// we must do this before unescaping the url to preserve any escaped +'s
-											{
-												everything_plugin_utf8_t *p;
-												
-												p = search_cbuf.buf;	
-												while(*p)
-												{
-													if (*p == '+')
-													{
-														*p++ = ' ';
-													}
-													else
-													{
-														p++;
-													}
-												}				
-											}
-											
-											// now unescape the url.
-											http_server_unescapeurl(&search_cbuf);
-											
-											c->search_string = everything_plugin_utf8_string_realloc_utf8_string(c->search_string,search_cbuf.buf);
-											
-											everything_plugin_utf8_buf_kill(&search_cbuf);
-										}
-										else
-										if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"o") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"offset") == 0))
-										{
-											c->offset = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"c") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"n") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"count") == 0))
-										{
-											c->show_max = everything_plugin_utf8_string_to_dword(value);
-											count_specified = 1;
-										}
-										else
-										if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"j") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"json") == 0))
-										{
-											c->json = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"i") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"case") == 0))
-										{
-											c->match_case = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"w") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"wholeword") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"whole_word") == 0))
-										{
-											c->match_whole_word = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"p") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"path") == 0))
-										{
-											c->match_path = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"r") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"regex") == 0))
-										{
-											c->match_regex = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"m") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"diacritics") == 0))
-										{
-											c->match_diacritics = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"prefix") == 0)
-										{
-											c->match_prefix = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"suffix") == 0)
-										{
-											c->match_suffix = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"ignore_punctuation") == 0)
-										{
-											c->ignore_punctuation = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"ignore_whitespace") == 0)
-										{
-											c->ignore_whitespace = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"path_column") == 0)
-										{
-											c->path_column = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"size_column") == 0)
-										{
-											c->size_column = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"date_modified_column") == 0)
-										{
-											c->date_modified_column = everything_plugin_utf8_string_to_dword(value);
-										}
-										else
-										if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"sort") == 0)
-										{
-											if (everything_plugin_utf8_string_compare(value,(const everything_plugin_utf8_t *)"size") == 0)
-											{
-												c->sort = HTTP_SERVER_SORT_SIZE;
-											}
-											else
-											if (everything_plugin_utf8_string_compare(value,(const everything_plugin_utf8_t *)"path") == 0)
-											{
-												c->sort = HTTP_SERVER_SORT_PATH;
-											}
-											else
-											if (everything_plugin_utf8_string_compare(value,(const everything_plugin_utf8_t *)"date_modified") == 0)
-											{
-												c->sort = HTTP_SERVER_SORT_DATE_MODIFIED;
-											}
-											else
-											if (everything_plugin_utf8_string_compare(value,(const everything_plugin_utf8_t *)"name") == 0)
-											{
-												c->sort = HTTP_SERVER_SORT_NAME;
-											}
-										}
-										else
-										if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"ascending") == 0)
-										{
-											c->sort_ascending = everything_plugin_utf8_string_to_dword(value);
-										}
-										
-										break;
-									}
-									else
-									{
-										p++;
-									}
-								}
-							}
-							
-							break;
-						}
-						else
-						{
-							p++;
-						}
-					}
-						
-					// dont search if a filename is specified, pass the query strings to filename incase 
-					// its a htm with java script.
-					if ((!*filename) && (c->search_string))
-					{
-						if (c->json)
-						{
-							if (!count_specified)
-							{
-								c->show_max = 0xffffffff;
-							}
-						}
-						
-						http_server_search(c);
-					}
-					else
-					{
-						everything_plugin_utf8_buf_t filename_cbuf;
-						
-						everything_plugin_utf8_buf_init(&filename_cbuf);
-
-						everything_plugin_utf8_buf_copy_utf8_string(&filename_cbuf,filename);
-
-						// escapeurl first
-						http_server_unescapeurl(&filename_cbuf);
-
-						// convert '/' to '\\' for canonizcalize.
-						{
-							everything_plugin_utf8_t *p;
-							
-							// skip starting '/' 
-							
-							p = filename_cbuf.buf;	
-							
-							if (*p == '/')
-							{
-								p++;
-							}				
-							
-							while(*p)
-							{
-								if (*p == '/')
-								{
-									*p++ = '\\';
-								}
-								else
-								{
-									p++;
-								}
-							}				
-						}
-
-						// remove ..'s
-						everything_plugin_utf8_buf_path_canonicalize(&filename_cbuf);
-
-						if ((!*filename_cbuf.buf) && (*http_server_default_page))
-						{
-							// root
-							// serve default page 
-							// if no default page set, serve the volume list below..
-							if (!http_server_send_file2(c,http_server_default_page,0))
-							{
-								http_server_error(c,404,(const everything_plugin_utf8_t *)"Not Found");
-							}
-						}
-						else
-						{
-							// send file or path..
-							if (!http_server_send_file(c,filename_cbuf.buf))
-							{
-								// remove trailing backslash.
-								{
-									everything_plugin_utf8_t *p;
-									
-									p = filename_cbuf.buf;	
-									while(*p)
-									{
-										if ((*p == '\\') && (!p[1]))
-										{
-											*p = 0;
-
-											break;
-										}
-
-										p++;
-									}								
-								}
-							
-								if (!http_server_send_path(c,filename_cbuf.buf))
-								{
-									http_server_error(c,404,(const everything_plugin_utf8_t *)"Not Found");
-								}
-							}
-						}
-
-						everything_plugin_utf8_buf_kill(&filename_cbuf);
-					}		
-				}
+				if (status == 200) http_server_serve_request(c);
+				else if (status) http_server_error(c,status,reason);
 			}
 			else
 			{
 				// get not specified, or bad get
 				http_server_error(c,400,(const everything_plugin_utf8_t *)"Bad Request");
 			}
-			
+
 			c->got_header = 1;
 		}
+	}
+}
+
+static void http_server_serve_request(http_server_client_t *c)
+{
+	uintptr_t count_specified;
+	everything_plugin_utf8_t *p;
+	everything_plugin_utf8_t *filename;
+
+	count_specified = 0;
+
+	p = c->get + 1;
+	filename = p;
+
+	while(*p)
+	{
+		if (*p == '#')
+		{
+			break;
+		}
+		else
+		if (*p == '?')
+		{
+			// skip ? and terminate last value
+			*p++ = 0;
+
+			while(*p)
+			{
+				everything_plugin_utf8_t *key;
+				everything_plugin_utf8_t *value;
+
+				key = p;
+
+				while(*p)
+				{
+					if (*p == '#')
+					{
+						break;
+					}
+					else
+					if (*p == '=')
+					{
+						*p++ = 0;
+
+						value = p;
+
+						while(*p)
+						{
+							if (*p == '#')
+							{
+								break;
+							}
+							else
+							if (*p == '&')
+							{
+								*p++ = 0;
+
+								break;
+							}
+							else
+							if (*p == '+')
+							{
+								// treat any + after the ? as a space.
+								*p = ' ';
+							}
+
+							p++;
+						}
+
+						// p path, i case, r regex, m diacritics, w wholeword
+
+						if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"s") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"q") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"search") == 0))
+						{
+							everything_plugin_utf8_buf_t search_cbuf;
+
+							everything_plugin_utf8_buf_init(&search_cbuf);
+
+							everything_plugin_utf8_buf_copy_utf8_string(&search_cbuf,value);
+
+
+							// convert + to white space
+							// we must do this before unescaping the url to preserve any escaped +'s
+							{
+								everything_plugin_utf8_t *p;
+
+								p = search_cbuf.buf;
+								while(*p)
+								{
+									if (*p == '+')
+									{
+										*p++ = ' ';
+									}
+									else
+									{
+										p++;
+									}
+								}
+							}
+
+							// now unescape the url.
+							http_server_unescapeurl(&search_cbuf);
+
+							c->search_string = everything_plugin_utf8_string_realloc_utf8_string(c->search_string,search_cbuf.buf);
+
+							everything_plugin_utf8_buf_kill(&search_cbuf);
+						}
+						else
+						if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"o") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"offset") == 0))
+						{
+							c->offset = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"c") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"n") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"count") == 0))
+						{
+							c->show_max = everything_plugin_utf8_string_to_dword(value);
+							count_specified = 1;
+						}
+						else
+						if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"j") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"json") == 0))
+						{
+							c->json = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"i") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"case") == 0))
+						{
+							c->match_case = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"w") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"wholeword") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"whole_word") == 0))
+						{
+							c->match_whole_word = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"p") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"path") == 0))
+						{
+							c->match_path = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"r") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"regex") == 0))
+						{
+							c->match_regex = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if ((everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"m") == 0) || (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"diacritics") == 0))
+						{
+							c->match_diacritics = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"prefix") == 0)
+						{
+							c->match_prefix = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"suffix") == 0)
+						{
+							c->match_suffix = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"ignore_punctuation") == 0)
+						{
+							c->ignore_punctuation = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"ignore_whitespace") == 0)
+						{
+							c->ignore_whitespace = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"path_column") == 0)
+						{
+							c->path_column = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"size_column") == 0)
+						{
+							c->size_column = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"date_modified_column") == 0)
+						{
+							c->date_modified_column = everything_plugin_utf8_string_to_dword(value);
+						}
+						else
+						if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"sort") == 0)
+						{
+							if (everything_plugin_utf8_string_compare(value,(const everything_plugin_utf8_t *)"size") == 0)
+							{
+								c->sort = HTTP_SERVER_SORT_SIZE;
+							}
+							else
+							if (everything_plugin_utf8_string_compare(value,(const everything_plugin_utf8_t *)"path") == 0)
+							{
+								c->sort = HTTP_SERVER_SORT_PATH;
+							}
+							else
+							if (everything_plugin_utf8_string_compare(value,(const everything_plugin_utf8_t *)"date_modified") == 0)
+							{
+								c->sort = HTTP_SERVER_SORT_DATE_MODIFIED;
+							}
+							else
+							if (everything_plugin_utf8_string_compare(value,(const everything_plugin_utf8_t *)"name") == 0)
+							{
+								c->sort = HTTP_SERVER_SORT_NAME;
+							}
+						}
+						else
+						if (everything_plugin_utf8_string_compare(key,(const everything_plugin_utf8_t *)"ascending") == 0)
+						{
+							c->sort_ascending = everything_plugin_utf8_string_to_dword(value);
+						}
+
+						break;
+					}
+					else
+					{
+						p++;
+					}
+				}
+			}
+
+			break;
+		}
+		else
+		{
+			p++;
+		}
+	}
+
+	// dont search if a filename is specified, pass the query strings to filename incase
+	// its a htm with java script.
+	if ((!*filename) && (c->search_string))
+	{
+		if (c->json)
+		{
+			if (!count_specified)
+			{
+				c->show_max = 0xffffffff;
+			}
+		}
+
+		http_server_search(c);
+	}
+	else
+	{
+		everything_plugin_utf8_buf_t filename_cbuf;
+
+		everything_plugin_utf8_buf_init(&filename_cbuf);
+
+		everything_plugin_utf8_buf_copy_utf8_string(&filename_cbuf,filename);
+
+		// escapeurl first
+		http_server_unescapeurl(&filename_cbuf);
+
+		// convert '/' to '\\' for canonizcalize.
+		{
+			everything_plugin_utf8_t *p;
+
+			// skip starting '/'
+
+			p = filename_cbuf.buf;
+
+			if (*p == '/')
+			{
+				p++;
+			}
+
+			while(*p)
+			{
+				if (*p == '/')
+				{
+					*p++ = '\\';
+				}
+				else
+				{
+					p++;
+				}
+			}
+		}
+
+		// remove ..'s
+		everything_plugin_utf8_buf_path_canonicalize(&filename_cbuf);
+
+		if ((!*filename_cbuf.buf) && (*http_server_default_page))
+		{
+			// root
+			// serve default page
+			// if no default page set, serve the volume list below..
+			if (!http_server_send_file2(c,http_server_default_page,0))
+			{
+				http_server_error(c,404,(const everything_plugin_utf8_t *)"Not Found");
+			}
+		}
+		else
+		{
+			// send file or path..
+			if (!http_server_send_file(c,filename_cbuf.buf))
+			{
+				// remove trailing backslash.
+				{
+					everything_plugin_utf8_t *p;
+
+					p = filename_cbuf.buf;
+					while(*p)
+					{
+						if ((*p == '\\') && (!p[1]))
+						{
+							*p = 0;
+
+							break;
+						}
+
+						p++;
+					}
+				}
+
+				if (!http_server_send_path(c,filename_cbuf.buf))
+				{
+					http_server_error(c,404,(const everything_plugin_utf8_t *)"Not Found");
+				}
+			}
+		}
+
+		everything_plugin_utf8_buf_kill(&filename_cbuf);
 	}
 }
 
@@ -4078,6 +4219,11 @@ static void http_server_shutdown(void)
 	http_server_sessions_reset();
 	if (_http_server) 
 	{
+		if (_http_server->auth_timer)
+		{
+			KillTimer(_http_server->hwnd,_http_server->auth_timer);
+			_http_server->auth_timer = 0;
+		}
 		// destroy listening sockets.
 		{
 			http_server_listen_t *l;
@@ -4555,6 +4701,11 @@ static LRESULT WINAPI http_server_window_proc(HWND hwnd,UINT msg,WPARAM wParam,L
 			break;
 		}
 			
+		case WM_TIMER:
+			if (_http_server && _http_server->hwnd == hwnd && wParam == _http_server->auth_timer)
+				http_server_poll_auth_jobs(0);
+			break;
+
 		// update client socket
 		case HTTP_SERVER_WM_CLIENT:
 		{
@@ -5612,6 +5763,26 @@ static int http_server_validate_totp_options(HWND page_hwnd)
 	return 1;
 }
 
+static const WCHAR *http_server_auth_notice(void)
+{
+	int migration = http_server_seed_migration_warning();
+	if (migration == 1) return L"Windows could not protect the old TOTP key. Save again before closing Everything or enroll a new key.";
+	if (migration == 2) return L"The old TOTP key could not be migrated. Enroll a new key or restore a protected backup.";
+	if (*http_server_stored_seed && !*http_server_totp_secret) return L"This Windows account cannot unlock the saved TOTP key. Enroll a new key or restore the original profile.";
+	if (strchr((const char *)http_server_username,':')) return L"The saved username contains a colon. Choose a new HTTP Basic username to sign in.";
+	return NULL;
+}
+
+static void http_server_refresh_auth_notice(void)
+{
+	if (http_server_notice_hwnd)
+	{
+		const WCHAR *notice = http_server_auth_notice();
+		SetWindowTextW(http_server_notice_hwnd,notice ? notice : L"");
+		ShowWindow(http_server_notice_hwnd,notice ? SW_SHOWNA : SW_HIDE);
+	}
+}
+
 /* Validate the complete draft before replacing live credentials. */
 static int http_server_save_auth_options(HWND page_hwnd,int server_enabled)
 {
@@ -5646,25 +5817,31 @@ static int http_server_save_auth_options(HWND page_hwnd,int server_enabled)
 		goto done;
 	}
 
-	if (totp_enabled && (!http_server_totp_enabled || secret_changed || server_enabled))
+	/* An unreadable active seed must not prevent ordinary access policy changes. */
+	if (everything_plugin_utf8_string_compare(username.buf,http_server_username) != 0 &&
+		(strchr((const char *)username.buf,':') || (totp_enabled && !*username.buf)))
 	{
+		MessageBoxW(page_hwnd,L"HTTP Basic usernames cannot contain a colon. TOTP also requires a nonempty username.",L"HTTP Server",MB_OK|MB_ICONWARNING);
+		goto done;
+	}
+	if (totp_enabled && (!http_server_totp_enabled || key_changed))
+	{
+		WCHAR code[8];
+		unsigned int value = 0;
+		int i,length,match;
 		if (!http_server_validate_totp_options(page_hwnd)) goto done;
-		if (!http_server_totp_enabled || key_changed)
+		length = GetDlgItemTextW(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_CODE_EDITBOX,code,8);
+		for (i = 0; i < length && code[i] >= L'0' && code[i] <= L'9'; i++)
 		{
-			WCHAR code[8];
-			unsigned int value = 0;
-			int i;
-			int length = GetDlgItemTextW(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_CODE_EDITBOX,code,8);
-			for (i = 0; i < length && code[i] >= L'0' && code[i] <= L'9'; i++)
-			{
-				value = value * 10 + (code[i] - L'0');
-			}
-			SecureZeroMemory(code,sizeof(code));
-			if (length != 6 || i != 6 || !http_server_totp_match(secret.buf,value,&verified_step))
-			{
-				MessageBoxW(page_hwnd,L"Enter the current six-digit code from the authenticator using this secret.",L"HTTP Server",MB_OK|MB_ICONWARNING);
-				goto done;
-			}
+			value = value * 10 + (code[i] - L'0');
+		}
+		SecureZeroMemory(code,sizeof(code));
+		match = (length == 6 && i == 6) ? http_server_totp_match(secret.buf,value,&verified_step) : 0;
+		if (match != 1)
+		{
+			MessageBoxW(page_hwnd,match < 0 ? L"Windows could not verify the TOTP code. Check the system clock and cryptography provider." :
+				L"Enter the current six-digit code from the authenticator using this secret.",L"HTTP Server",MB_OK|MB_ICONWARNING);
+			goto done;
 		}
 	}
 
@@ -5717,6 +5894,7 @@ static int http_server_save_auth_options(HWND page_hwnd,int server_enabled)
 	http_server_secure_cookies = secure_cookies;
 	RemovePropW(page_hwnd,HTTP_SERVER_RESET_SEED_PROPERTY);
 	http_server_totp_enabled = totp_enabled;
+	http_server_refresh_auth_notice();
 	if (policy_changed) http_server_sessions_reset();
 	SetDlgItemTextW(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_CODE_EDITBOX,L"");
 	saved = 1;

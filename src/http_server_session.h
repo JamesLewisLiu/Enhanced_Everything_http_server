@@ -20,6 +20,7 @@ typedef struct
 {
 	http_server_peer_key_t peer;
 	char token[HTTP_SERVER_SESSION_TOKEN_LEN + 1];
+	int reserved;
 	ULONGLONG expires;
 } http_server_session_t;
 
@@ -31,10 +32,16 @@ typedef struct
 } http_server_login_limit_t;
 
 static http_server_session_t http_server_sessions[32];
-static http_server_login_limit_t http_server_peer_limits[HTTP_SERVER_ACCOUNT_FAILURE_LIMIT * 2];
+/* Unknown usernames can fill the general table. The account budget permits
+ * at most two fixed windows' worth of real-account failures in any 60s span.
+ * Reserve that many more slots so new real-account peers can still log in. */
+#define HTTP_SERVER_GENERAL_PEER_SLOTS 60
+#define HTTP_SERVER_TOTAL_PEER_SLOTS (HTTP_SERVER_GENERAL_PEER_SLOTS + 2 * HTTP_SERVER_ACCOUNT_FAILURE_LIMIT)
+static http_server_login_limit_t http_server_peer_limits[HTTP_SERVER_TOTAL_PEER_SLOTS];
 static http_server_login_limit_t http_server_account_limit;
 static ULONGLONG http_server_highest_wall_step;
 static ULONGLONG http_server_migration_floor;
+static ULONGLONG http_server_session_generation;
 static http_server_random_t http_server_random_bytes;
 
 static int http_server_peer_key(const SOCKADDR_STORAGE *peer, http_server_peer_key_t *key)
@@ -70,6 +77,7 @@ static ULONGLONG http_server_elapsed_seconds(void)
 static void http_server_sessions_reset(void)
 {
 	ULONGLONG step;
+	http_server_session_generation++;
 	SecureZeroMemory(http_server_sessions,sizeof(http_server_sessions));
 	memset(http_server_peer_limits,0,sizeof(http_server_peer_limits));
 	memset(&http_server_account_limit,0,sizeof(http_server_account_limit));
@@ -134,19 +142,24 @@ static int http_server_random_hex(char *out, size_t bytes)
 	return 1;
 }
 
-static http_server_login_limit_t *http_server_peer_limit(const http_server_peer_key_t *key, ULONGLONG now)
+static http_server_login_limit_t *http_server_peer_limit(const http_server_peer_key_t *key,
+	ULONGLONG now, size_t allocation_slots)
 {
-	http_server_login_limit_t *oldest = &http_server_peer_limits[0];
+	http_server_login_limit_t *available = NULL;
 	size_t i;
-	for (i = 0; i < sizeof(http_server_peer_limits) / sizeof(http_server_peer_limits[0]); i++)
+	for (i = 0; i < HTTP_SERVER_TOTAL_PEER_SLOTS; i++)
 	{
 		http_server_login_limit_t *limit = &http_server_peer_limits[i];
-		if (limit->expires > now && !memcmp(&limit->peer,key,sizeof(*key))) return limit;
-		if (limit->expires < oldest->expires) oldest = limit;
+		if (limit->expires > now)
+		{
+			if (!memcmp(&limit->peer,key,sizeof(*key))) return limit;
+		}
+		else if (!available && i < allocation_slots)
+		{
+			available = limit;
+		}
 	}
-	/* Unrelated usernames/peers must not turn a full table into account lockout.
-	 * Real-account failures remain bounded by the separate account limit. */
-	return oldest;
+	return available;
 }
 
 static int http_server_login_allowed(const SOCKADDR_STORAGE *peer)
@@ -157,9 +170,8 @@ static int http_server_login_allowed(const SOCKADDR_STORAGE *peer)
 	if (now == (ULONGLONG)-1 || !http_server_peer_key(peer,&key)) return 0;
 	if (http_server_account_limit.expires > now &&
 		http_server_account_limit.failures >= HTTP_SERVER_ACCOUNT_FAILURE_LIMIT) return 0;
-	limit = http_server_peer_limit(&key,now);
-	return limit->expires <= now || memcmp(&limit->peer,&key,sizeof(key)) ||
-		limit->failures < HTTP_SERVER_PEER_FAILURE_LIMIT;
+	limit = http_server_peer_limit(&key,now,0);
+	return !limit || limit->failures < HTTP_SERVER_PEER_FAILURE_LIMIT;
 }
 
 static void http_server_record_failure(http_server_login_limit_t *limit, ULONGLONG now)
@@ -172,54 +184,61 @@ static void http_server_record_failure(http_server_login_limit_t *limit, ULONGLO
 	limit->failures++;
 }
 
-static void http_server_login_failed(const SOCKADDR_STORAGE *peer, int count_account)
+/* If a new unknown peer cannot be tracked, rate-limit that invalid request.
+ * An existing peer keeps its quota until expiry, even when both tables fill. */
+static int http_server_login_failed(const SOCKADDR_STORAGE *peer, int count_account)
 {
 	http_server_peer_key_t key;
 	http_server_login_limit_t *limit;
 	ULONGLONG now = http_server_elapsed_seconds();
-	if (now == (ULONGLONG)-1 || !http_server_peer_key(peer,&key)) return;
+	if (now == (ULONGLONG)-1 || !http_server_peer_key(peer,&key)) return 0;
 	if (count_account) http_server_record_failure(&http_server_account_limit,now);
-	limit = http_server_peer_limit(&key,now);
-	if (memcmp(&limit->peer,&key,sizeof(key)))
-	{
-		limit->expires = 0;
-		limit->peer = key;
-	}
+	limit = http_server_peer_limit(&key,now,
+		count_account ? HTTP_SERVER_TOTAL_PEER_SLOTS : HTTP_SERVER_GENERAL_PEER_SLOTS);
+	if (!limit) return 0;
+	limit->peer = key;
 	http_server_record_failure(limit,now);
+	return 1;
 }
 
-static int http_server_session_issue(const SOCKADDR_STORAGE *peer, const unsigned char *secret,
-	ULONGLONG matched_step, char *token)
+/* A reserved slot has no expiry, so its token cannot authenticate a client.
+ * Only the window thread touches slots, including when a replay worker finishes. */
+static int http_server_session_prepare(const SOCKADDR_STORAGE *peer,ULONGLONG matched_step,
+	http_server_session_t **reserved)
 {
 	http_server_peer_key_t key;
 	ULONGLONG now = http_server_elapsed_seconds();
-	ULONGLONG current_step;
 	size_t i;
 
 	if (now == (ULONGLONG)-1 || !http_server_peer_key(peer,&key)) return -1;
 	if (http_server_login_clock_rollback()) return -2;
-	current_step = http_server_highest_wall_step;
-	if (matched_step < current_step - 1 || matched_step > current_step + 1) return 0;
-
+	if (matched_step < http_server_highest_wall_step - 1 || matched_step > http_server_highest_wall_step + 1) return 0;
 	for (i = 0; i < sizeof(http_server_sessions) / sizeof(http_server_sessions[0]); i++)
 	{
 		http_server_session_t *session = &http_server_sessions[i];
-		int result;
-		if (session->expires > now) continue;
-		if (!http_server_random_hex(token,HTTP_SERVER_SESSION_TOKEN_LEN / 2)) return -1;
-		result = http_server_claim_totp_step(secret,matched_step,current_step,http_server_migration_floor);
-		if (result != 1)
-		{
-			SecureZeroMemory(token,HTTP_SERVER_SESSION_TOKEN_LEN + 1);
-			return result;
-		}
-		memcpy(session->token,token,sizeof(session->token));
+		if (session->reserved || session->expires > now) continue;
+		if (!http_server_random_hex(session->token,HTTP_SERVER_SESSION_TOKEN_LEN / 2)) return -1;
 		session->peer = key;
-		session->expires = now + HTTP_SERVER_SESSION_SECONDS;
+		session->expires = 0;
+		session->reserved = 1;
+		*reserved = session;
 		return 1;
 	}
 	return -1;
 }
+
+static int http_server_session_publish(http_server_session_t *session,ULONGLONG matched_step,char *token)
+{
+	ULONGLONG now = http_server_elapsed_seconds();
+	if (now == (ULONGLONG)-1 || !session->reserved) return -1;
+	if (http_server_login_clock_rollback()) return -2;
+	if (matched_step < http_server_highest_wall_step - 1 || matched_step > http_server_highest_wall_step + 1) return -1;
+	memcpy(token,session->token,sizeof(session->token));
+	session->expires = now + HTTP_SERVER_SESSION_SECONDS;
+	session->reserved = 0;
+	return 1;
+}
+
 
 static int http_server_session_valid(const SOCKADDR_STORAGE *peer, const char *token)
 {

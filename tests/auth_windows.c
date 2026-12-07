@@ -48,6 +48,19 @@ static WCHAR replay_path[160];
 #undef QueryPerformanceCounter
 #undef QueryPerformanceFrequency
 
+/* Synchronous test driver for the individual session and durable-claim helpers. */
+static int http_server_session_issue(const SOCKADDR_STORAGE *peer,const unsigned char *secret,
+	ULONGLONG matched_step,char *token)
+{
+	http_server_session_t *session;
+	int result = http_server_session_prepare(peer,matched_step,&session);
+	if (result != 1) return result;
+	result = http_server_claim_totp_step(secret,matched_step,http_server_highest_wall_step,http_server_migration_floor);
+	if (result == 1) result = http_server_session_publish(session,matched_step,token);
+	if (result != 1) SecureZeroMemory(session,sizeof(*session));
+	return result;
+}
+
 #define CHECK(condition) do { if (!(condition)) { \
 	fprintf(stderr, "Failed on line %d: %s\n", __LINE__, #condition); exit(1); \
 } } while (0)
@@ -87,6 +100,19 @@ static void test_allowlist(void)
 	CHECK(http_server_ip_allowlist(range, &mapped));
 	CHECK(http_server_ip_allowlist(RULE("192.0.2.100"), &hit));
 	CHECK(http_server_ip_allowlist(RULE("192.0.2.0/24"), &miss));
+	CHECK(http_server_ip_allowlist(RULE("::ffff:192.0.2.100"), &hit));
+	CHECK(http_server_ip_allowlist(RULE("::ffff:192.0.2.100"), &mapped));
+	CHECK(!http_server_ip_allowlist(RULE("::ffff:192.0.2.100"), &miss));
+	CHECK(http_server_ip_allowlist(RULE("::ffff:c000:0264/126"), &hit));
+	CHECK(http_server_ip_allowlist(RULE("::ffff:c000:0264/126"), &mapped));
+	CHECK(!http_server_ip_allowlist(RULE("::ffff:c000:0264/126"), &miss));
+	CHECK(http_server_ip_allowlist(RULE("::ffff:0:0/96"), &hit));
+	CHECK(http_server_ip_allowlist(RULE("::ffff:0:0/96"), &mapped));
+	CHECK(!http_server_ip_allowlist(RULE("::ffff:0:0/96"), &ipv6));
+	CHECK(!http_server_ip_allowlist(RULE("::ffff:0:0/95"), &mapped));
+	CHECK(!http_server_ip_allowlist(RULE("::/0"), &hit));
+	CHECK(!http_server_ip_allowlist(RULE("::/0"), &mapped));
+	CHECK(http_server_ip_allowlist(RULE("::/0"), &ipv6));
 	CHECK(http_server_ip_allowlist(RULE("192.0.2.100, 2001:db8::/64"), &ipv6));
 	CHECK(!http_server_ip_allowlist(RULE("192.0.2.100, 192.0.2.[5-1]"), &hit));
 	CHECK(http_server_ip_allowlist(RULE("fe80::%12/64"), &link1));
@@ -99,20 +125,35 @@ static void test_allowlist(void)
 /* RFC 6238 Appendix B, SHA-1 test key, reduced to the plugin's six digits. */
 static const unsigned char rfc_secret[] = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 
+static NTSTATUS WINAPI failed_hash(BCRYPT_ALG_HANDLE algorithm, PUCHAR key, ULONG key_size,
+	PUCHAR input, ULONG input_size, PUCHAR output, ULONG output_size)
+{
+	(void)algorithm; (void)key; (void)key_size; (void)input; (void)input_size;
+	(void)output; (void)output_size;
+	return (NTSTATUS)0xc0000001L;
+}
+
 static void test_totp(void)
 {
 	ULONGLONG matched = 0;
+	http_server_bcrypt_hash_t hash = http_server_bcrypt_hash;
 
 	unix_seconds = 59;
-	CHECK(http_server_totp_match(rfc_secret, 287082, &matched) && matched == 1);
+	CHECK(http_server_totp_match(rfc_secret, 287082, &matched) == 1 && matched == 1);
 	unix_seconds = 60;
-	CHECK(http_server_totp_match(rfc_secret, 287082, &matched) && matched == 1);
+	CHECK(http_server_totp_match(rfc_secret, 287082, &matched) == 1 && matched == 1);
 	unix_seconds = 90;
-	CHECK(!http_server_totp_verify(rfc_secret, 287082));
+	CHECK(http_server_totp_verify(rfc_secret, 287082) == 0);
 	unix_seconds = 1111111109;
-	CHECK(http_server_totp_match(rfc_secret, 81804, &matched));
+	CHECK(http_server_totp_match(rfc_secret, 81804, &matched) == 1);
 	CHECK(matched == unix_seconds / 30);
-	CHECK(!http_server_totp_verify(RULE("invalid!"), 81804));
+	CHECK(http_server_totp_verify(RULE("invalid!"), 81804) == -1);
+	CHECK(http_server_totp_verify(RULE(""), 81804) == -1);
+	http_server_bcrypt_hash = NULL;
+	CHECK(http_server_totp_match(rfc_secret,81804,&matched) == -1 && matched == 0);
+	http_server_bcrypt_hash = failed_hash;
+	CHECK(http_server_totp_match(rfc_secret,81804,&matched) == -1 && matched == 0);
+	http_server_bcrypt_hash = hash;
 }
 
 static void test_session(void)
@@ -127,7 +168,7 @@ static void test_session(void)
 	http_server_sessions_reset();
 	CHECK(http_server_session_issue(&peer, rfc_secret, unix_seconds / 30, token) == 0);
 	unix_seconds = 1111111109;
-	CHECK(http_server_totp_match(rfc_secret, 81804, &matched));
+	CHECK(http_server_totp_match(rfc_secret, 81804, &matched) == 1);
 	CHECK(http_server_session_issue(&peer, rfc_secret, matched, token) == 1);
 	CHECK(strlen(token) == HTTP_SERVER_SESSION_TOKEN_LEN);
 	CHECK(http_server_session_valid(&peer, token));
@@ -183,32 +224,34 @@ static void test_throttling(void)
 	unsigned int i;
 
 	http_server_sessions_reset();
-	/* Unknown accounts can throttle their own peer, including at capacity,
-	 * but they cannot consume this server's real-account failure allowance. */
-	for (i = 0; i < 100; i++)
+	/* Preserve a partially consumed allowance across unknown-source churn. */
+	for (i = 0; i < HTTP_SERVER_PEER_FAILURE_LIMIT - 1; i++)
+		CHECK(http_server_login_failed(&peer,0));
+	for (i = 0; i < HTTP_SERVER_GENERAL_PEER_SLOTS + 40; i++)
 	{
 		source = peer_address("198.51.100.1",0);
 		((SOCKADDR_IN *)&source)->sin_addr.S_un.S_un_b.s_b4 = (BYTE)(i + 1);
 		CHECK(http_server_login_allowed(&source));
-		http_server_login_failed(&source,0);
+		CHECK(http_server_login_failed(&source,0) == (i < HTTP_SERVER_GENERAL_PEER_SLOTS - 1));
 	}
-	CHECK(http_server_login_allowed(&peer));
 	CHECK(!http_server_account_limit.failures);
-	http_server_sessions_reset();
+	CHECK(http_server_login_allowed(&peer));
+	CHECK(http_server_login_failed(&peer,1));
+	CHECK(!http_server_login_allowed(&mapped));
+	/* Account attempts from an unrelated new peer still get their own quota. */
 	for (i = 0; i < HTTP_SERVER_PEER_FAILURE_LIMIT; i++)
 	{
-		CHECK(http_server_login_allowed(&peer));
-		http_server_login_failed(&peer,1);
+		CHECK(http_server_login_allowed(&other));
+		CHECK(http_server_login_failed(&other,1));
 	}
-	CHECK(!http_server_login_allowed(&mapped));
-	CHECK(http_server_login_allowed(&other));
+	CHECK(!http_server_login_allowed(&other));
 	elapsed_seconds += HTTP_SERVER_LOGIN_WINDOW_SECONDS;
 	CHECK(http_server_login_allowed(&peer));
 	for (i = 0; i < HTTP_SERVER_ACCOUNT_FAILURE_LIMIT; i++)
 	{
 		((SOCKADDR_IN *)&source)->sin_addr.S_un.S_un_b.s_b4 = (BYTE)(i + 1);
 		CHECK(http_server_login_allowed(&source));
-		http_server_login_failed(&source,1);
+		CHECK(http_server_login_failed(&source,1));
 	}
 	CHECK(!http_server_login_allowed(&other));
 	elapsed_seconds += HTTP_SERVER_LOGIN_WINDOW_SECONDS;

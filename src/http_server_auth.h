@@ -2,6 +2,7 @@
 
 #include <limits.h>
 
+#define HTTP_SERVER_TOTP_KEY_MIN 16
 #define HTTP_SERVER_TOTP_KEY_MAX 64
 
 typedef INT (WSAAPI *http_server_inet_pton_t)(INT, PCSTR, PVOID);
@@ -132,10 +133,14 @@ static int http_server_ipv4_range(const unsigned char **entry, const unsigned ch
 	return 1;
 }
 
-static const unsigned char *http_server_peer_ipv4(const SOCKADDR_STORAGE *peer)
+static int http_server_ipv4_mapped(const unsigned char *address)
 {
 	static const unsigned char mapped_prefix[12] = {0,0,0,0,0,0,0,0,0,0,255,255};
+	return !memcmp(address,mapped_prefix,sizeof(mapped_prefix));
+}
 
+static const unsigned char *http_server_peer_ipv4(const SOCKADDR_STORAGE *peer)
+{
 	if (peer && peer->ss_family == AF_INET)
 	{
 		return (const unsigned char *)&((const SOCKADDR_IN *)peer)->sin_addr;
@@ -143,7 +148,7 @@ static const unsigned char *http_server_peer_ipv4(const SOCKADDR_STORAGE *peer)
 	if (peer && peer->ss_family == AF_INET6)
 	{
 		const unsigned char *ipv6 = (const unsigned char *)&((const SOCKADDR_IN6 *)peer)->sin6_addr;
-		if (!memcmp(ipv6,mapped_prefix,sizeof(mapped_prefix))) return ipv6 + sizeof(mapped_prefix);
+		if (http_server_ipv4_mapped(ipv6)) return ipv6 + 12;
 	}
 	return NULL;
 }
@@ -162,7 +167,8 @@ static int http_server_ip_allowlist(const unsigned char *list, const SOCKADDR_ST
 	while (*list)
 	{
 		char address[46];
-		unsigned char network[16];
+		unsigned char network_bytes[16];
+		unsigned char *network = network_bytes;
 		const unsigned char *remote = NULL;
 		const unsigned char *scan;
 		unsigned int length = 0;
@@ -226,11 +232,18 @@ static int http_server_ip_allowlist(const unsigned char *list, const SOCKADDR_ST
 		}
 		else if (scope) return 0;
 
+		/* A mapped prefix entirely within ::ffff:0:0/96 describes IPv4. */
+		if (family == AF_INET6 && bits >= 96 && http_server_ipv4_mapped(network))
+		{
+			family = AF_INET;
+			network += 12;
+			bits -= 96;
+		}
 		if (family == AF_INET)
 		{
 			remote = ipv4;
 		}
-		else if (peer && peer->ss_family == AF_INET6)
+		else if (!ipv4 && peer && peer->ss_family == AF_INET6)
 		{
 			const SOCKADDR_IN6 *peer6 = (const SOCKADDR_IN6 *)peer;
 			const unsigned char *address6 = (const unsigned char *)&peer6->sin6_addr;
@@ -286,16 +299,17 @@ static unsigned int http_server_totp_key(const unsigned char *text, unsigned cha
 		}
 	}
 
-	if (length < 16 || pending || bits >= 5 || (padding && (symbols + padding) % 8)) return 0;
+	if (length < HTTP_SERVER_TOTP_KEY_MIN || pending || bits >= 5 || (padding && (symbols + padding) % 8)) return 0;
 	return length;
 }
 
 static int http_server_totp_same_key(const unsigned char *a, const unsigned char *b)
 {
-	unsigned char left[HTTP_SERVER_TOTP_KEY_MAX], right[HTTP_SERVER_TOTP_KEY_MAX];
+	/* All accepted SHA-1 HMAC keys fit in one 64-byte block. */
+	unsigned char left[HTTP_SERVER_TOTP_KEY_MAX] = {0}, right[HTTP_SERVER_TOTP_KEY_MAX] = {0};
 	unsigned int n = http_server_totp_key(a,left);
 	unsigned int m = http_server_totp_key(b,right);
-	int equal = n && n == m && !memcmp(left,right,n);
+	int equal = n && m && !memcmp(left,right,sizeof(left));
 	SecureZeroMemory(left,sizeof(left));
 	SecureZeroMemory(right,sizeof(right));
 	return equal;
@@ -332,31 +346,42 @@ static ULONGLONG http_server_totp_current_step(void)
 	return (timestamp.QuadPart - 116444736000000000ULL) / 300000000ULL;
 }
 
+/* Return 1 for a match, 0 for an incorrect code, -1 for an unusable
+ * configured seed, clock or cryptography provider. Only 0 is a login failure. */
 static int http_server_totp_match(const unsigned char *secret, unsigned int submitted, ULONGLONG *matched_step)
 {
 	BCRYPT_ALG_HANDLE algorithm;
 	unsigned char key[HTTP_SERVER_TOTP_KEY_MAX];
 	unsigned int length, code, offset;
 	ULONGLONG step = http_server_totp_current_step();
-	int matched = 0;
+	ULONGLONG verified = 0;
+	int result = -1;
 
-	if (!step || !http_server_bcrypt_open || !http_server_bcrypt_close || !http_server_bcrypt_hash) return 0;
-	length = http_server_totp_key(secret, key);
+	*matched_step = 0;
+	if (!step || !secret || !http_server_bcrypt_open || !http_server_bcrypt_close || !http_server_bcrypt_hash) return -1;
+	length = http_server_totp_key(secret,key);
 	if (length && http_server_bcrypt_open(&algorithm, BCRYPT_SHA1_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG) == 0)
 	{
+		result = 0;
 		for (offset = 0; offset < 3; offset++)
 		{
 			ULONGLONG candidate = step - 1 + offset;
-			if (http_server_totp_code(algorithm, key, length, candidate, &code) && code == submitted)
+			if (!http_server_totp_code(algorithm,key,length,candidate,&code))
 			{
-				*matched_step = candidate;
-				matched = 1;
+				result = -1;
+				break;
+			}
+			if (code == submitted)
+			{
+				result = 1;
+				verified = candidate;
 			}
 		}
 		http_server_bcrypt_close(algorithm, 0);
 	}
-	SecureZeroMemory(key, sizeof(key));
-	return matched;
+	SecureZeroMemory(key,sizeof(key));
+	if (result == 1) *matched_step = verified;
+	return result;
 }
 
 static int http_server_totp_verify(const unsigned char *secret, unsigned int submitted)

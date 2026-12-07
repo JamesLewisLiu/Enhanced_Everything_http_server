@@ -48,9 +48,10 @@ msbuild vs2019\http_server.vcxproj /m /p:Configuration=Release /p:Platform=x64
 ```
 
 The DLL is written to `vs2019\x64\Release\http_server64.dll`.
-The **Windows x64** GitHub Actions workflow builds this project and runs the
-authentication, HTTP request, DPAPI storage and cross-process replay tests on
-Windows Server 2022.
+The **Windows x64** GitHub Actions workflow loads the built DLL and checks its
+plugin entry point, initialization and teardown on Windows Server 2022. It
+also runs tests for authentication, HTTP requests, the settings page, DPAPI
+storage and cross-process replay protection.
 Successful runs publish the DLL as the **everything-http-server-x64** workflow
 artifact.
 
@@ -162,13 +163,15 @@ octets. Bracketed octets must match the listed values even in host bits.
 Without a suffix, all fixed octets must match exactly.
 
 Link-local IPv6 clients require a link-local rule with the numeric Windows
-interface index after `%`. Broad IPv6 rules such as `::/0` cover unscoped
-addresses only. Use `Get-NetIPInterface -AddressFamily IPv6` in PowerShell
-to find the interface index.
+interface index after `%`. Use `Get-NetIPInterface -AddressFamily IPv6` in
+PowerShell to find it. Native IPv4 and IPv4-mapped IPv6 clients share the same
+rules. For example, `::ffff:192.0.2.0/120` is equivalent to `192.0.2.0/24`.
+A broad IPv6 rule such as `::/0` applies only to native, unscoped IPv6.
 
 To enable TOTP on Windows 10 or later:
 
-1. Set the HTTP server username. Create a Base32 secret of at least 16 decoded
+1. Set the HTTP server username. Both password and TOTP logins use HTTP Basic,
+   so choose a username without a colon. Create a Base32 secret of at least 16 decoded
    bytes and enter the same secret in your authenticator and in the masked
    field next to **Use TOTP**. Configure the authenticator for SHA-1, six digits
    and a 30-second period.
@@ -190,12 +193,22 @@ To enable TOTP on Windows 10 or later:
 The server limits failed TOTP logins to five per source per minute. Failed
 credentials for the configured username also count toward the account limit
 of thirty per minute. A throttled request receives HTTP 429. Existing sessions
-can continue using their cookies.
+can continue using their cookies. A failure to unlock the key or run the
+Windows cryptographic provider returns HTTP 503 and preserves the login quota.
 
 Windows DPAPI protects the saved secret for the current Windows user.
-The plugin migrates older plaintext keys on settings save. Each verified key
-has a replay record in that user's registry, shared across plugin instances
-and retained across restarts. If the system clock moves backwards, new
+The plugin encrypts older plaintext keys during migration. If Windows cannot
+protect the key, the settings page displays a warning and the next save writes
+only a recovery marker. Restore access to the Windows profile and save again
+while Everything is still open. After closing Everything, re-enroll the key
+from a trusted copy or set up a new one. You can still remove trusted IPs and
+disable downloads while a key is unavailable.
+
+Each verified key has a replay record in that user's registry, shared across
+plugin instances and retained across restarts. Equivalent HMAC keys share one
+record. When upgrading instances that share a key, stop all of them before
+installing the new version so it can import their previous records.
+If the system clock moves backwards, new
 logins can receive HTTP 503. Correct the clock, or, after synchronizing the
 server and authenticator clocks, enroll a new secret using **Verify code**
 and apply. Re-enrollment revokes active sessions. Moving encrypted settings

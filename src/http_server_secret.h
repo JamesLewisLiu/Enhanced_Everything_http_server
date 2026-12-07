@@ -2,13 +2,37 @@
  * separate lifetimes. Keep an unreadable setting intact for account recovery. */
 #include <wincrypt.h>
 #include <dpapi.h>
+#include <stdio.h>
 
 #define HTTP_SERVER_DPAPI_PREFIX "dpapi1:"
+#define HTTP_SERVER_PENDING_PREFIX "pending-migration1:"
 #define HTTP_SERVER_MAX_SEED_TEXT 4096
 #define HTTP_SERVER_MAX_DPAPI_BLOB 65536
 
 static everything_plugin_utf8_t *http_server_stored_seed;
 static int http_server_seed_needs_migration;
+/* A nonsecret id associates a settings reload with the recovery copy still in
+ * this plugin instance. A different marker must never activate that copy. */
+static char http_server_migration_marker[sizeof(HTTP_SERVER_PENDING_PREFIX) + 32];
+
+static void http_server_new_migration_marker(void)
+{
+	static DWORD serial;
+	FILETIME time;
+	GetSystemTimeAsFileTime(&time);
+	snprintf(http_server_migration_marker,sizeof(http_server_migration_marker),
+		HTTP_SERVER_PENDING_PREFIX "%08lx%08lx%08lx%08lx",
+		(unsigned long)time.dwHighDateTime,(unsigned long)time.dwLowDateTime,
+		(unsigned long)GetCurrentProcessId(),(unsigned long)++serial);
+}
+
+static int http_server_seed_migration_warning(void)
+{
+	if (http_server_seed_needs_migration) return 1;
+	if (http_server_stored_seed && !strncmp((const char *)http_server_stored_seed,
+		HTTP_SERVER_PENDING_PREFIX,sizeof(HTTP_SERVER_PENDING_PREFIX)-1)) return 2;
+	return 0;
+}
 
 typedef BOOL (WINAPI *http_server_protect_data_t)(DATA_BLOB *,LPCWSTR,DATA_BLOB *,PVOID,
 	CRYPTPROTECT_PROMPTSTRUCT *,DWORD,DATA_BLOB *);
@@ -152,10 +176,20 @@ static void http_server_migrate_seed(void)
 {
 	if (http_server_seed_needs_migration && !http_server_store_totp_secret(http_server_stored_seed))
 	{
-		/* The host rewrites the entire settings file. Keep the original value
-		 * until encryption succeeds and retry migration on the next save. */
+		/* Keep the recovery copy until encryption succeeds. The settings writer
+		 * only receives its nonsecret marker while migration is pending. */
 		everything_plugin_debug_printf((const unsigned char *)"HTTP Server: unable to protect the existing TOTP key. Check the Windows user profile.\n");
 	}
+}
+
+static const unsigned char *http_server_seed_for_settings(void)
+{
+	http_server_migrate_seed();
+	if (http_server_seed_needs_migration)
+	{
+		return (const unsigned char *)http_server_migration_marker;
+	}
+	return http_server_stored_seed;
 }
 
 static void http_server_load_seed(void *settings)
@@ -165,6 +199,12 @@ static void http_server_load_seed(void *settings)
 	unsigned char *empty = everything_plugin_utf8_string_alloc_utf8_string((const unsigned char *)"");
 	unsigned char *stored = everything_plugin_get_setting_string(settings,(const unsigned char *)"totp_secret",empty);
 
+	if (http_server_seed_needs_migration && !strcmp((const char *)stored,http_server_migration_marker))
+	{
+		http_server_free_secret(stored);
+		http_server_migrate_seed();
+		return;
+	}
 	http_server_free_secret(http_server_stored_seed);
 	http_server_stored_seed = stored;
 	http_server_seed_needs_migration = 0;
@@ -178,6 +218,7 @@ static void http_server_load_seed(void *settings)
 	}
 	else if (*stored && !strchr((const char *)stored,':'))
 	{
+		http_server_new_migration_marker();
 		http_server_seed_needs_migration = 1;
 	}
 	http_server_free_secret(http_server_totp_secret);
