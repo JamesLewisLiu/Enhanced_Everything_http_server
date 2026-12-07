@@ -8,6 +8,7 @@ Allow users to search and access your files from a webbrowser.
 [Start a HTTP Server](#Start-a-HTTP-server)<br/>
 [View a HTTP server](#View-a-HTTP-server)<br/>
 [Set a username and password](#Set-a-username-and-password)<br/>
+[IP whitelist and TOTP](#ip-whitelist-and-totp)<br/>
 [Disable file downloading](#Disable-file-downloading)<br/>
 [URL query string](#URL-query-string)<br/>
 [Change the default HTTP files](#Change-the-default-HTTP-files)<br/>
@@ -112,6 +113,66 @@ To change the HTTP server username and password
 *   Click **OK**
 <br/><br/><br/>  
 
+
+
+IP whitelist and TOTP
+---------------------
+
+In **Tools → Options → HTTP Server**, enter trusted clients in **IP whitelist**.
+Separate entries with commas, semicolons or whitespace. With a username and
+password configured, matching TCP peers can access the server without signing
+in. Other peers must authenticate. The plugin uses the actual connection
+address. Behind a reverse proxy, all proxied requests may arrive from the same
+address, so leave the proxy address out of the whitelist if its users should
+authenticate individually.
+
+| Entry | Matches |
+| --- | --- |
+| `192.0.2.5` or `2001:db8::5` | One address |
+| `192.0.2.0/24` or `2001:db8::/32` | A CIDR network |
+| `fe80::5%12` or `fe80::%12/64` | A link-local IPv6 address or network on interface 12 |
+| `192.0.2.[1,5,100-254]/24` | Only `192.0.2.1`, `192.0.2.5` and `192.0.2.100` through `192.0.2.254` |
+
+IPv4 bracket groups can contain individual numbers and inclusive ranges from
+0 to 255, with no spaces inside the group. A CIDR suffix masks the fixed
+octets. Bracketed octets must match the listed values even in host bits.
+Without a suffix, all fixed octets must match exactly.
+
+Link-local IPv6 clients require a link-local rule with the numeric Windows
+interface index after `%`. Broad IPv6 rules such as `::/0` cover unscoped
+addresses only. Use `Get-NetIPInterface -AddressFamily IPv6` in PowerShell
+to find the interface index.
+
+To enable TOTP on Windows 10 or later:
+
+1. Set the HTTP server username. Create a Base32 secret of at least 16 decoded
+   bytes and enter the same secret in your authenticator and in the masked
+   field next to **Use TOTP**. Configure the authenticator for SHA-1, six digits
+   and a 30-second period.
+2. Check **Use TOTP**, enter a current six-digit code in **Verify code**, and
+   apply. The same verification is required when replacing the secret. While
+   TOTP is enabled the password field is disabled. To switch a running server
+   back to password authentication, supply or retain a nonempty password.
+3. Outside the whitelist, enter the username and a current authenticator code
+   in the browser's Basic login prompt. Each successful login consumes a time
+   step. The server accepts one adjacent step on either side for clock skew.
+   After the plugin loads, the first usable code can take up to one minute.
+4. Keep cookies enabled. A successful login starts a ten-minute session bound
+   to the connecting IP. For scripted requests, retain and resend the session
+   cookie. Stopping the server or applying authentication changes ends active
+   sessions. A new login requires a fresh code.
+
+The server limits failed TOTP logins to five per source and thirty across the
+account per minute. A throttled request receives HTTP 429. Existing authenticated
+sessions can continue using their cookies. The plugin protects the saved TOTP
+secret with Windows DPAPI for the current Windows user. Existing plaintext keys
+are migrated on settings save. Moving encrypted settings to another Windows
+account requires enrolling a secret for that account.
+
+Use HTTPS termination for connections over untrusted networks. Set
+`X-Forwarded-Proto: https` at the TLS terminator to mark the host-only session
+cookie `Secure`. Session cookies also have `HttpOnly` and `SameSite=Strict`.
+Whitelist matching and session binding both use the TCP peer address.
 
 
 Disable file downloading
