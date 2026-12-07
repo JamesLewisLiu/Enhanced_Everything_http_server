@@ -115,24 +115,36 @@ static unsigned char *http_server_decrypt_seed(const unsigned char *hex)
 	return seed;
 }
 
-/* Commit both values together, only after all fallible operations succeed. */
-static int http_server_store_totp_secret(const unsigned char *candidate)
+/* Stage the DPAPI value before an enrollment code is consumed. */
+static int http_server_prepare_totp_secret(const unsigned char *candidate, unsigned char **plain, unsigned char **stored)
 {
-	unsigned char *encrypted = http_server_encrypt_seed(candidate);
-	unsigned char *plain;
-
-	if (!encrypted) return 0;
-	plain = everything_plugin_utf8_string_alloc_utf8_string(candidate);
-	if (!plain)
+	*plain = NULL;
+	*stored = http_server_encrypt_seed(candidate);
+	if (!*stored) return 0;
+	*plain = everything_plugin_utf8_string_alloc_utf8_string(candidate);
+	if (!*plain)
 	{
-		http_server_free_secret(encrypted);
+		http_server_free_secret(*stored);
+		*stored = NULL;
 		return 0;
 	}
+	return 1;
+}
+
+static void http_server_commit_totp_secret(unsigned char *plain, unsigned char *stored)
+{
 	http_server_free_secret(http_server_totp_secret);
 	http_server_free_secret(http_server_stored_seed);
 	http_server_totp_secret = plain;
-	http_server_stored_seed = encrypted;
+	http_server_stored_seed = stored;
 	http_server_seed_needs_migration = 0;
+}
+
+static int http_server_store_totp_secret(const unsigned char *candidate)
+{
+	unsigned char *plain, *stored;
+	if (!http_server_prepare_totp_secret(candidate,&plain,&stored)) return 0;
+	http_server_commit_totp_secret(plain,stored);
 	return 1;
 }
 

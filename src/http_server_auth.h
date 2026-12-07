@@ -290,6 +290,17 @@ static unsigned int http_server_totp_key(const unsigned char *text, unsigned cha
 	return length;
 }
 
+static int http_server_totp_same_key(const unsigned char *a, const unsigned char *b)
+{
+	unsigned char left[HTTP_SERVER_TOTP_KEY_MAX], right[HTTP_SERVER_TOTP_KEY_MAX];
+	unsigned int n = http_server_totp_key(a,left);
+	unsigned int m = http_server_totp_key(b,right);
+	int equal = n && n == m && !memcmp(left,right,n);
+	SecureZeroMemory(left,sizeof(left));
+	SecureZeroMemory(right,sizeof(right));
+	return equal;
+}
+
 static int http_server_totp_code(BCRYPT_ALG_HANDLE algorithm, unsigned char *key, unsigned int length, ULONGLONG step, unsigned int *code)
 {
 	unsigned char counter[8];

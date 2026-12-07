@@ -1,6 +1,6 @@
 /*
  * In an x64 Visual Studio developer command prompt at the repository root:
- *   cl /nologo /W4 /TC tests\auth_windows.c /Fe:auth_windows.exe
+ *   cl /nologo /W4 /TC tests\auth_windows.c /Fe:auth_windows.exe advapi32.lib
  *   auth_windows.exe
  * Requires Windows 10 or later. Only the wall and monotonic clocks are replaced.
  */
@@ -35,6 +35,9 @@ static BOOL test_frequency(LARGE_INTEGER *ticks)
 	ticks->QuadPart = 1;
 	return TRUE;
 }
+
+static WCHAR replay_path[160];
+#define HTTP_SERVER_TOTP_REPLAY_REGISTRY_PATH replay_path
 
 #define GetSystemTimeAsFileTime test_file_time
 #define QueryPerformanceCounter test_counter
@@ -122,22 +125,53 @@ static void test_session(void)
 
 	unix_seconds = 300;
 	http_server_sessions_reset();
-	CHECK(!http_server_session_issue(&peer, unix_seconds / 30, token));
+	CHECK(http_server_session_issue(&peer, rfc_secret, unix_seconds / 30, token) == 0);
 	unix_seconds = 1111111109;
 	CHECK(http_server_totp_match(rfc_secret, 81804, &matched));
-	CHECK(http_server_session_issue(&peer, matched, token));
+	CHECK(http_server_session_issue(&peer, rfc_secret, matched, token) == 1);
 	CHECK(strlen(token) == HTTP_SERVER_SESSION_TOKEN_LEN);
 	CHECK(http_server_session_valid(&peer, token));
 	CHECK(!http_server_session_valid(&other, token));
-	CHECK(!http_server_session_issue(&other, matched, duplicate));
+	CHECK(http_server_session_issue(&other, rfc_secret, matched, duplicate) == 0);
 	elapsed_seconds += HTTP_SERVER_SESSION_SECONDS;
 	CHECK(!http_server_session_valid(&peer, token));
-	CHECK(!http_server_session_issue(&peer, matched, duplicate));
+	CHECK(http_server_session_issue(&peer, rfc_secret, matched, duplicate) == 0);
 	unix_seconds += 30;
-	CHECK(http_server_session_issue(&peer, matched + 1, token));
+	CHECK(http_server_session_issue(&peer, rfc_secret, matched + 1, token) == 1);
 	http_server_sessions_reset();
 	CHECK(!http_server_session_valid(&peer, token));
-	CHECK(!http_server_session_issue(&peer, matched + 1, duplicate));
+	CHECK(http_server_session_issue(&peer, rfc_secret, matched + 1, duplicate) == 0);
+}
+
+static void test_clock_rollback(void)
+{
+	static const unsigned char replacement[] = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+	SOCKADDR_STORAGE peer = peer_address("192.0.2.100",0);
+	char token[HTTP_SERVER_SESSION_TOKEN_LEN + 1];
+	ULONGLONG previous = unix_seconds;
+
+	unix_seconds -= 600;
+	CHECK(http_server_login_clock_rollback());
+	CHECK(http_server_session_issue(&peer,rfc_secret,unix_seconds/30,token) == -2);
+	http_server_sessions_reset();
+	CHECK(http_server_login_clock_rollback());
+	unix_seconds = previous;
+	CHECK(!http_server_login_clock_rollback());
+	unix_seconds -= 600;
+	CHECK(http_server_login_clock_rekey(rfc_secret,unix_seconds/30) == -2);
+	CHECK(http_server_login_clock_rekey(replacement,unix_seconds/30) == 1);
+	CHECK(!http_server_login_clock_rollback());
+	CHECK(http_server_session_issue(&peer,replacement,unix_seconds/30,token) == 0);
+	unix_seconds += 30;
+	CHECK(http_server_session_issue(&peer,replacement,unix_seconds/30,token) == 1);
+	/* A new process at corrected UTC must still respect the saved old-key step. */
+	http_server_highest_wall_step = 0;
+	http_server_migration_floor = 0;
+	http_server_sessions_reset();
+	CHECK(http_server_session_issue(&peer,rfc_secret,unix_seconds/30,token) == -2);
+	CHECK(http_server_session_issue(&peer,replacement,unix_seconds/30,token) == 0);
+	unix_seconds += 30;
+	CHECK(http_server_session_issue(&peer,replacement,unix_seconds/30,token) == 1);
 }
 
 static void test_throttling(void)
@@ -149,10 +183,22 @@ static void test_throttling(void)
 	unsigned int i;
 
 	http_server_sessions_reset();
+	/* Unknown accounts can throttle their own peer, including at capacity,
+	 * but they cannot consume this server's real-account failure allowance. */
+	for (i = 0; i < 100; i++)
+	{
+		source = peer_address("198.51.100.1",0);
+		((SOCKADDR_IN *)&source)->sin_addr.S_un.S_un_b.s_b4 = (BYTE)(i + 1);
+		CHECK(http_server_login_allowed(&source));
+		http_server_login_failed(&source,0);
+	}
+	CHECK(http_server_login_allowed(&peer));
+	CHECK(!http_server_account_limit.failures);
+	http_server_sessions_reset();
 	for (i = 0; i < HTTP_SERVER_PEER_FAILURE_LIMIT; i++)
 	{
 		CHECK(http_server_login_allowed(&peer));
-		http_server_login_failed(&peer);
+		http_server_login_failed(&peer,1);
 	}
 	CHECK(!http_server_login_allowed(&mapped));
 	CHECK(http_server_login_allowed(&other));
@@ -162,7 +208,7 @@ static void test_throttling(void)
 	{
 		((SOCKADDR_IN *)&source)->sin_addr.S_un.S_un_b.s_b4 = (BYTE)(i + 1);
 		CHECK(http_server_login_allowed(&source));
-		http_server_login_failed(&source);
+		http_server_login_failed(&source,1);
 	}
 	CHECK(!http_server_login_allowed(&other));
 	elapsed_seconds += HTTP_SERVER_LOGIN_WINDOW_SECONDS;
@@ -171,13 +217,20 @@ static void test_throttling(void)
 
 int main(void)
 {
+	FILETIME stamp;
+	GetSystemTimeAsFileTime(&stamp);
+	swprintf(replay_path,sizeof(replay_path)/sizeof(replay_path[0]),
+		L"Software\\Everything HTTP Server tests %lu-%08lx%08lx",
+		GetCurrentProcessId(),stamp.dwHighDateTime,stamp.dwLowDateTime);
 	http_server_auth_init();
 	CHECK(http_server_inet_pton && http_server_bcrypt_open && http_server_bcrypt_close && http_server_bcrypt_hash);
 	test_allowlist();
 	test_totp();
 	test_session();
+	test_clock_rollback();
 	test_throttling();
 	http_server_auth_kill();
+	CHECK(RegDeleteKeyW(HKEY_CURRENT_USER,replay_path) == ERROR_SUCCESS);
 	puts("Windows authentication regression checks passed.");
 	return 0;
 }

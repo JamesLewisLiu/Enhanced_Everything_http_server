@@ -3,6 +3,7 @@ HTTP Server Plugin for [Everything 1.5](https://www.voidtools.com/forum/viewtopi
 Allow users to search and access your files from a webbrowser.
 
 [Download](#download)<br/>
+[Build on Windows](#build-on-windows)<br/>
 [Install Guide](#Plug-in-Installation)<br/>
 [Setup Guide](#Plug-in-Setup)<br/>
 [Start a HTTP Server](#Start-a-HTTP-server)<br/>
@@ -30,6 +31,28 @@ https://github.com/voidtools/http_server/releases
 <br/><br/><br/>
 
 
+
+Build on Windows
+----------------
+
+Install the **Desktop development with C++** workload in Visual Studio 2019 or
+2022 and Windows SDK **10.0.19041.0 or later**. The supported plugin project
+is `vs2019/http_server.vcxproj`. It uses the selected Visual Studio
+installation's default C++ toolset and the latest installed Windows 10 or 11
+SDK. The VS2005 project predates these SDK requirements.
+
+From an **x64 Native Tools Command Prompt** at the repository root, run:
+
+```bat
+msbuild vs2019\http_server.vcxproj /m /p:Configuration=Release /p:Platform=x64
+```
+
+The DLL is written to `vs2019\x64\Release\http_server64.dll`.
+The **Windows x64** GitHub Actions workflow builds this project and runs the
+authentication, HTTP request, DPAPI storage and cross-process replay tests on
+Windows Server 2022.
+Successful runs publish the DLL as the **everything-http-server-x64** workflow
+artifact.
 
 Everything HTTP Server Options:
 
@@ -156,23 +179,37 @@ To enable TOTP on Windows 10 or later:
 3. Outside the whitelist, enter the username and a current authenticator code
    in the browser's Basic login prompt. Each successful login consumes a time
    step. The server accepts one adjacent step on either side for clock skew.
-   After the plugin loads, the first usable code can take up to one minute.
+   Enrollment also consumes its verification code. Use the next code for the
+   first browser login. On upgrade from a version without a saved replay
+   record, an existing key can take up to one minute to accept a fresh code.
 4. Keep cookies enabled. A successful login starts a ten-minute session bound
-   to the connecting IP. For scripted requests, retain and resend the session
-   cookie. Stopping the server or applying authentication changes ends active
-   sessions. A new login requires a fresh code.
+   to the connecting IP. For scripted requests, retain and resend the cookie as
+   issued. Each running plugin instance chooses its own cookie name. Stopping
+   the server or applying authentication changes ends active sessions.
 
-The server limits failed TOTP logins to five per source and thirty across the
-account per minute. A throttled request receives HTTP 429. Existing authenticated
-sessions can continue using their cookies. The plugin protects the saved TOTP
-secret with Windows DPAPI for the current Windows user. Existing plaintext keys
-are migrated on settings save. Moving encrypted settings to another Windows
-account requires enrolling a secret for that account.
+The server limits failed TOTP logins to five per source per minute. Failed
+credentials for the configured username also count toward the account limit
+of thirty per minute. A throttled request receives HTTP 429. Existing sessions
+can continue using their cookies.
 
-Use HTTPS termination for connections over untrusted networks. Set
-`X-Forwarded-Proto: https` at the TLS terminator to mark the host-only session
-cookie `Secure`. Session cookies also have `HttpOnly` and `SameSite=Strict`.
-Whitelist matching and session binding both use the TCP peer address.
+Windows DPAPI protects the saved secret for the current Windows user.
+The plugin migrates older plaintext keys on settings save. Each verified key
+has a replay record in that user's registry, shared across plugin instances
+and retained across restarts. If the system clock moves backwards, new
+logins can receive HTTP 503. Correct the clock, or, after synchronizing the
+server and authenticator clocks, enroll a new secret using **Verify code**
+and apply. Re-enrollment revokes active sessions. Moving encrypted settings
+to another Windows account requires enrolling a secret for that account.
+Applying **Restore Defaults** also erases a stored secret that cannot be
+decrypted by the current account.
+
+For HTTPS deployments, enable **Always use Secure session cookies (HTTPS)**
+to enforce the cookie flag independently of proxy headers. The plugin also
+marks the cookie `Secure` when the TLS terminator sets
+`X-Forwarded-Proto: https`. All session cookies are host-only and use `HttpOnly` and
+`SameSite=Strict`. Browsers share host cookies across ports. Give services in
+different trust domains separate hostnames. Protected downloads, including
+range responses, use `Cache-Control: private, no-store`.
 
 
 Disable file downloading

@@ -1,5 +1,5 @@
 /* x64 Visual Studio developer prompt from the repository root:
- * cl /nologo /TC tests\http_server_request_test.c user32.lib && http_server_request_test.exe
+ * cl /nologo /TC tests\http_server_request_test.c user32.lib advapi32.lib && http_server_request_test.exe
  * The test feeds in-memory HTTP/1.0 requests through the plugin receive callback.
  */
 #define WIN32_LEAN_AND_MEAN
@@ -8,6 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static WCHAR test_replay_registry[128];
+#define HTTP_SERVER_TOTP_REPLAY_REGISTRY_PATH test_replay_registry
 
 static ULONGLONG test_seconds = 300;
 static void test_file_time(FILETIME *time)
@@ -28,6 +31,32 @@ typedef everything_plugin_utf8_t utf8;
 static const char *input;
 static char response[4096];
 static http_server_t server;
+static size_t sent_bytes;
+static int send_blocked;
+static int write_closed;
+
+static int WINAPI send_bytes(EVERYTHING_PLUGIN_OS_WINSOCK_SOCKET socket,const void *data,uintptr_t size)
+{
+	size_t count = size > 61 ? 61 : size;
+	(void)socket;
+	if (send_blocked)
+	{
+		send_blocked = 0;
+		return SOCKET_ERROR;
+	}
+	CHECK(sent_bytes + count < sizeof(response));
+	memcpy(response+sent_bytes,data,count);
+	sent_bytes += count;
+	return (int)count;
+}
+
+static int WINAPI finish_send(EVERYTHING_PLUGIN_OS_WINSOCK_SOCKET socket,int how)
+{
+	(void)socket;
+	CHECK(how == EVERYTHING_PLUGIN_OS_WINSOCK_SD_SEND);
+	write_closed = 1;
+	return 0;
+}
 
 static int WINAPI receive_bytes(EVERYTHING_PLUGIN_OS_WINSOCK_SOCKET socket,void *out,uintptr_t size)
 {
@@ -84,6 +113,8 @@ static void setup(void)
 	http_server_totp_secret=(utf8 *)"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 	http_server_totp_enabled=1;
 	everything_plugin_network_recv=receive_bytes;
+	everything_plugin_network_send=send_bytes;
+	everything_plugin_os_winsock_shutdown=finish_send;
 	everything_plugin_os_winsock_WSAGetLastError=would_block;
 	everything_plugin_mem_alloc=malloc;
 	everything_plugin_mem_free=free;
@@ -109,35 +140,91 @@ static void setup(void)
 	test_seconds=1111111109;
 }
 
-static void request(const char *headers,const char *status)
+static void collect_response(http_server_client_t *client,const char *status)
 {
-	http_server_client_t client={0};
-	SOCKADDR_IN *peer=(SOCKADDR_IN *)&client.peer;
-	http_server_send_chunk_t *chunk;
-	size_t used=0;
+	sent_bytes = 0;
+	write_closed = 0;
+	send_blocked = 1;
+	client->data_file = INVALID_HANDLE_VALUE;
+	CHECK(http_server_client_update_send(client));
+	CHECK(!sent_bytes && client->send_remaining && !write_closed);
+	CHECK(http_server_client_update_send(client));
+	CHECK(!client->send_chunk_start);
+	CHECK(!client->send_shutdown || write_closed);
+	response[sent_bytes] = 0;
+	CHECK(!strncmp(response,status,strlen(status)));
+}
 
-	peer->sin_family=AF_INET;
-	CHECK(http_server_inet_pton(AF_INET,"192.0.2.5",&peer->sin_addr)==1);
-	input="GET /file.gif HTTP/1.0\r\n";
+static void request_from(unsigned int host,const char *headers,const char *status)
+{
+	http_server_client_t client = {0};
+	SOCKADDR_IN *peer = (SOCKADDR_IN *)&client.peer;
+	char address[16];
+
+	snprintf(address,sizeof(address),"192.0.2.%u",host);
+	peer->sin_family = AF_INET;
+	CHECK(http_server_inet_pton(AF_INET,address,&peer->sin_addr) == 1);
+	input = "GET /file.gif HTTP/1.0\r\n";
 	CHECK(http_server_client_update_recv(&client));
 	CHECK(!client.got_header);
-	input=headers;
+	input = headers;
 	CHECK(http_server_client_update_recv(&client));
 	CHECK(client.got_header && !client.authorization && !client.header_buffer);
 	CHECK(!client.session_cookie[0] && !client.new_session_cookie[0]);
-	chunk=client.send_chunk_start;
-	while (chunk)
-	{
-		http_server_send_chunk_t *next=chunk->next;
-		CHECK(used+chunk->size<sizeof(response));
-		memcpy(response+used,chunk->data,chunk->size);
-		used+=chunk->size;
-		http_server_send_chunk_destroy(chunk);
-		chunk=next;
-	}
-	response[used]=0;
-	CHECK(!strncmp(response,status,strlen(status)));
+	collect_response(&client,status);
 	free(client.get);
+}
+
+static void request(const char *headers,const char *status)
+{
+	request_from(5,headers,status);
+}
+
+static void test_cache_controls(void)
+{
+	http_server_client_t range = {0};
+	http_server_client_t listing = {0};
+	const char *private_policy = "Cache-Control: private, no-store\r\n";
+	http_server_totp_enabled = 0;
+	http_server_ip_whitelist = (utf8 *)"192.0.2.5";
+
+	request("\r\n","HTTP/1.0 200 ");
+	CHECK(strstr(response,private_policy));
+	request_from(6,"\r\n","HTTP/1.0 401 ");
+	CHECK(strstr(response,private_policy));
+	http_server_file_header(&range,(const utf8 *)"text/plain",100,130065084536092528ULL,0,1,5,10);
+	http_server_client_flush(&range);
+	collect_response(&range,"HTTP/1.0 206 ");
+	CHECK(strstr(response,private_policy));
+	http_server_client_send_header(&listing);
+	http_server_client_flush(&listing);
+	collect_response(&listing,"HTTP/1.0 200 ");
+	CHECK(strstr(response,private_policy));
+
+	http_server_username = http_server_password = (utf8 *)"";
+	request("\r\n","HTTP/1.0 200 ");
+	CHECK(strstr(response,"Cache-Control: private, max-age=3600\r\n"));
+	CHECK(!strstr(response,private_policy));
+}
+
+static void test_account_limit(void)
+{
+	const char *wrong_name = "Authorization: Basic Ym9iOjAwMDAwMA==\r\n\r\n";
+	const char *wrong_code = "Authorization: Basic YWxpY2U6c2F2ZWQ=\r\n\r\n";
+	unsigned int i;
+
+	http_server_sessions_reset();
+	for (i = 1; i <= HTTP_SERVER_ACCOUNT_FAILURE_LIMIT; i++)
+	{
+		request_from(i,wrong_name,"HTTP/1.0 401 ");
+	}
+	request_from(200,wrong_code,"HTTP/1.0 401 ");
+	for (i = 1; i < HTTP_SERVER_ACCOUNT_FAILURE_LIMIT; i++)
+	{
+		request_from(i,wrong_code,"HTTP/1.0 401 ");
+	}
+	request_from(201,wrong_code,"HTTP/1.0 429 ");
+	http_server_sessions_reset();
 }
 
 int main(void)
@@ -146,26 +233,51 @@ int main(void)
 	const char *cookie_value;
 	const char *auth="Authorization: Basic YWxpY2U6MDgxODA0\r\n\r\n";
 	char cookies[256];
+	char first_cookie_name[128];
+	char set_cookie_prefix[160];
 	unsigned int failure;
 
+	{
+		FILETIME now;
+		GetSystemTimeAsFileTime(&now);
+		swprintf(test_replay_registry,sizeof(test_replay_registry)/sizeof(WCHAR),
+			L"Software\\EverythingHttpRequestTest-%lu-%08lx%08lx",GetCurrentProcessId(),
+			now.dwHighDateTime,now.dwLowDateTime);
+	}
 	setup();
+	CHECK(http_server_init_cookie_name());
+	CHECK(strlen(http_server_cookie_name) < sizeof(first_cookie_name));
+	strcpy(first_cookie_name,http_server_cookie_name);
+	snprintf(set_cookie_prefix,sizeof(set_cookie_prefix),"Set-Cookie: %s=",first_cookie_name);
 	request("\r\n","HTTP/1.0 401 ");
 	request(auth,"HTTP/1.0 200 ");
-	cookie_value=strstr(response,"Set-Cookie: " HTTP_SERVER_SESSION_COOKIE "=");
+	cookie_value=strstr(response,set_cookie_prefix);
 	CHECK(cookie_value);
-	cookie_value+=sizeof("Set-Cookie: " HTTP_SERVER_SESSION_COOKIE "=")-1;
+	cookie_value += strlen(set_cookie_prefix);
 	CHECK(cookie_value[HTTP_SERVER_SESSION_TOKEN_LEN]==';');
 	CHECK(strstr(cookie_value,"HttpOnly") && strstr(cookie_value,"SameSite=Strict"));
-	snprintf(cookies,sizeof(cookies),"Cookie: x=ignored; " HTTP_SERVER_SESSION_COOKIE "=%.*s\r\n\r\n",
-		HTTP_SERVER_SESSION_TOKEN_LEN,cookie_value);
+	snprintf(cookies,sizeof(cookies),"Cookie: x=ignored; %s=%.*s\r\n\r\n",
+		first_cookie_name,HTTP_SERVER_SESSION_TOKEN_LEN,cookie_value);
 	request(auth,"HTTP/1.0 401 ");
 	request(cookies,"HTTP/1.0 200 ");
+	/* A separate listener must ignore the other listener's cookie name, even
+	 * when the test deliberately leaves its token in the same session table. */
+	http_server_cookie_name[0] = 0;
+	CHECK(http_server_init_cookie_name());
+	CHECK(strcmp(http_server_cookie_name,first_cookie_name) != 0);
+	request(cookies,"HTTP/1.0 401 ");
+	strcpy(http_server_cookie_name,first_cookie_name);
 	http_server_sessions_reset();
 	request(cookies,"HTTP/1.0 401 ");
 
 	/* The RFC 6238 SHA-1 value at this step is 69279037 (six digits: 279037). */
 	test_seconds = 2000000000;
-	request("X-Forwarded-Proto: https\r\nAuthorization: Basic YWxpY2U6Mjc5MDM3\r\n\r\n","HTTP/1.0 200 ");
+	http_server_secure_cookies = 1;
+	request("Authorization: Basic YWxpY2U6Mjc5MDM3\r\n\r\n","HTTP/1.0 200 ");
+	CHECK(strstr(response,"; Secure\r\n"));
+	http_server_secure_cookies = 0;
+	test_seconds = 20000000000ULL;
+	request("X-Forwarded-Proto: https\r\nAuthorization: Basic YWxpY2U6MzUzMTMw\r\n\r\n","HTTP/1.0 200 ");
 	CHECK(strstr(response,"; Secure\r\n"));
 	for (failure = 0; failure < HTTP_SERVER_PEER_FAILURE_LIMIT; failure++)
 	{
@@ -181,9 +293,12 @@ int main(void)
 	memset(oversized,'x',HTTP_SERVER_MAX_HEADER_BYTES);
 	oversized[HTTP_SERVER_MAX_HEADER_BYTES]=0;
 	request(oversized,"HTTP/1.0 431 ");
+	test_account_limit();
 	http_server_totp_enabled=0;
 	request("Authorization: Basic YWxpY2U6c2F2ZWQ=\r\n\r\n","HTTP/1.0 200 ");
+	test_cache_controls();
 	http_server_auth_kill();
+	RegDeleteKeyW(HKEY_CURRENT_USER,test_replay_registry);
 	puts("HTTP authentication request checks passed.");
 	return 0;
 }

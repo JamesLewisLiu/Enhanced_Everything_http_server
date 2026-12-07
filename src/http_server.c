@@ -43,7 +43,7 @@
 
 #define HTTP_SERVER_MAX_HEADER_BYTES 32768
 #define HTTP_SERVER_MAX_AUTH_BYTES 8192
-#define HTTP_SERVER_SESSION_COOKIE "EverythingHttpSession"
+#define HTTP_SERVER_COOKIE_PREFIX "EverythingHttpSession_"
 #define HTTP_SERVER_SEND_CHUNK_SIZE		65536
 #define HTTP_SERVER_DATA_CHUNK_SIZE		65536
 
@@ -90,7 +90,11 @@ enum
 	HTTP_SERVER_PLUGIN_ID_TOTP_SECRET_EDITBOX,
 	HTTP_SERVER_PLUGIN_ID_TOTP_CODE_STATIC,
 	HTTP_SERVER_PLUGIN_ID_TOTP_CODE_EDITBOX,
+	HTTP_SERVER_PLUGIN_ID_SECURE_COOKIES_TICKBOX,
 };
+
+#define HTTP_SERVER_RESET_SEED_PROPERTY L"Everything.HTTPServer.ResetSeed"
+#define HTTP_SERVER_SECURE_COOKIE_LABEL ((const everything_plugin_utf8_t *)"Always use Secure session cookies (HTTPS)")
 
 #define _WIN32_IE 0x0501
 #define _WIN32_WINNT 0x0501
@@ -104,6 +108,18 @@ enum
 #include "version.h"
 #include "http_server_auth.h"
 #include "http_server_session.h"
+
+/* Sessions belong to one plugin instance. Its cookie name has the same lifetime. */
+static char http_server_cookie_name[sizeof(HTTP_SERVER_COOKIE_PREFIX) + 32];
+
+static int http_server_init_cookie_name(void)
+{
+	size_t prefix_length = sizeof(HTTP_SERVER_COOKIE_PREFIX) - 1;
+	if (http_server_cookie_name[0]) return 1;
+	if (!http_server_random_hex(http_server_cookie_name + prefix_length,16)) return 0;
+	memcpy(http_server_cookie_name,HTTP_SERVER_COOKIE_PREFIX,prefix_length);
+	return 1;
+}
 
 #define HTTP_SERVER_STRING_MACRO(name,lowercase_ascii_name,string) HTTP_SERVER_STRING_##name,
 enum
@@ -396,6 +412,7 @@ static everything_plugin_utf8_t *http_server_password = NULL;
 static everything_plugin_utf8_t *http_server_ip_whitelist = NULL;
 static everything_plugin_utf8_t *http_server_totp_secret = NULL;
 static int http_server_totp_enabled = 0;
+static int http_server_secure_cookies = 0;
 static everything_plugin_utf8_t *http_server_home = NULL;
 static everything_plugin_utf8_t *http_server_default_page = NULL;
 static everything_plugin_utf8_t *http_server_log_file_name = NULL;
@@ -1159,6 +1176,7 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 			http_server_free_secret(http_server_totp_secret);
 			http_server_free_secret(http_server_stored_seed);
 			http_server_seed_needs_migration = 0;
+			http_server_cookie_name[0] = 0;
 			http_server_auth_kill();
 			everything_plugin_mem_free(http_server_home);
 			everything_plugin_mem_free(http_server_default_page);
@@ -1180,6 +1198,7 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 			http_server_ip_whitelist = everything_plugin_get_setting_string(data,(const everything_plugin_utf8_t *)"ip_whitelist",http_server_ip_whitelist);
 			http_server_load_seed(data);
 			http_server_totp_enabled = everything_plugin_get_setting_int(data,(const everything_plugin_utf8_t *)"totp_enabled",0) != 0;
+			http_server_secure_cookies = everything_plugin_get_setting_int(data,(const everything_plugin_utf8_t *)"secure_cookies",0) != 0;
 			http_server_home = everything_plugin_get_setting_string(data,(const everything_plugin_utf8_t *)"home",http_server_home);
 			http_server_default_page = everything_plugin_get_setting_string(data,(const everything_plugin_utf8_t *)"default_page",http_server_default_page);
 			http_server_log_file_name = everything_plugin_get_setting_string(data,(const everything_plugin_utf8_t *)"log_file_name",http_server_log_file_name);
@@ -1253,6 +1272,8 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 				everything_plugin_os_create_password_edit(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_SECRET_EDITBOX,WS_GROUP,http_server_totp_secret);
 				everything_plugin_os_create_static(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_CODE_STATIC,SS_LEFTNOWORDWRAP|WS_GROUP,(const everything_plugin_utf8_t *)"Verify code:");
 				everything_plugin_os_create_password_edit(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_CODE_EDITBOX,WS_GROUP|ES_NUMBER,(const everything_plugin_utf8_t *)"");
+				everything_plugin_os_create_checkbox(page_hwnd,HTTP_SERVER_PLUGIN_ID_SECURE_COOKIES_TICKBOX,WS_GROUP,http_server_secure_cookies,HTTP_SERVER_SECURE_COOKIE_LABEL);
+				everything_plugin_os_add_tooltip(((everything_plugin_load_options_page_t *)data)->tooltip_hwnd,page_hwnd,HTTP_SERVER_PLUGIN_ID_SECURE_COOKIES_TICKBOX,(const everything_plugin_utf8_t *)"Enable when clients access this server through HTTPS. Browsers send Secure session cookies only over HTTPS.");
 				everything_plugin_os_add_tooltip(((everything_plugin_load_options_page_t *)data)->tooltip_hwnd,page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_CODE_EDITBOX,(const everything_plugin_utf8_t *)"Enter a current six-digit code when enabling TOTP or changing its secret.");
 				everything_plugin_os_add_tooltip(((everything_plugin_load_options_page_t *)data)->tooltip_hwnd,page_hwnd,HTTP_SERVER_PLUGIN_ID_ALLOWLIST_EDITBOX,(const everything_plugin_utf8_t *)"IPv4, IPv6, CIDR or IPv4 ranges such as 192.0.2.[1,5,100-254]/24. Separate entries with commas, semicolons or spaces.");
 				everything_plugin_os_add_tooltip(((everything_plugin_load_options_page_t *)data)->tooltip_hwnd,page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_SECRET_EDITBOX,(const everything_plugin_utf8_t *)"Enter the same Base32 secret in the authenticator and here before checking Use TOTP.");
@@ -1328,6 +1349,7 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 			http_server_migrate_seed();
 			everything_plugin_set_setting_string(data,(const everything_plugin_utf8_t *)"totp_secret",http_server_stored_seed);
 			everything_plugin_set_setting_int(data,(const everything_plugin_utf8_t *)"totp_enabled",http_server_totp_enabled);
+			everything_plugin_set_setting_int(data,(const everything_plugin_utf8_t *)"secure_cookies",http_server_secure_cookies);
 			everything_plugin_set_setting_string(data,(const everything_plugin_utf8_t *)"home",http_server_home);
 			everything_plugin_set_setting_string(data,(const everything_plugin_utf8_t *)"default_page",http_server_default_page);
 			everything_plugin_set_setting_string(data,(const everything_plugin_utf8_t *)"log_file_name",http_server_log_file_name);
@@ -1351,8 +1373,9 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 					
 		case EVERYTHING_PLUGIN_PM_GET_OPTIONS_PAGE_MINMAX:
 			
-			((everything_plugin_get_options_page_minmax_t *)data)->wide = 200;
-			((everything_plugin_get_options_page_minmax_t *)data)->high = 392 + 3 * (EVERYTHING_PLUGIN_OS_DLG_EDIT_HIGH + EVERYTHING_PLUGIN_OS_DLG_SEPARATOR);
+			((everything_plugin_get_options_page_minmax_t *)data)->wide = 44 + everything_plugin_os_expand_dialog_text_logical_wide_no_prefix(
+				((everything_plugin_get_options_page_minmax_t *)data)->page_hwnd,HTTP_SERVER_SECURE_COOKIE_LABEL,156);
+			((everything_plugin_get_options_page_minmax_t *)data)->high = 392 + 3 * (EVERYTHING_PLUGIN_OS_DLG_EDIT_HIGH + EVERYTHING_PLUGIN_OS_DLG_SEPARATOR) + EVERYTHING_PLUGIN_OS_DLG_CHECKBOX_HIGH + EVERYTHING_PLUGIN_OS_DLG_SEPARATOR;
 			return (void *)1;
 			
 		case EVERYTHING_PLUGIN_PM_SIZE_OPTIONS_PAGE:
@@ -1427,6 +1450,9 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 				everything_plugin_os_set_dlg_rect(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_CODE_EDITBOX,x+static_wide,y,75,EVERYTHING_PLUGIN_OS_DLG_EDIT_HIGH);
 				y += EVERYTHING_PLUGIN_OS_DLG_EDIT_HIGH + EVERYTHING_PLUGIN_OS_DLG_SEPARATOR;
 
+				everything_plugin_os_set_dlg_rect(page_hwnd,HTTP_SERVER_PLUGIN_ID_SECURE_COOKIES_TICKBOX,x,y,wide,EVERYTHING_PLUGIN_OS_DLG_CHECKBOX_HIGH);
+				y += EVERYTHING_PLUGIN_OS_DLG_CHECKBOX_HIGH + EVERYTHING_PLUGIN_OS_DLG_SEPARATOR;
+
 				everything_plugin_os_set_dlg_rect(page_hwnd,HTTP_SERVER_PLUGIN_ID_LOGGING_ENABLED_TICKBOX,x,y,wide,EVERYTHING_PLUGIN_OS_DLG_CHECKBOX_HIGH);
 				y += EVERYTHING_PLUGIN_OS_DLG_CHECKBOX_HIGH + EVERYTHING_PLUGIN_OS_DLG_SEPARATOR;
 
@@ -1487,12 +1513,17 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 				
 				switch(((everything_plugin_options_page_proc_t *)data)->msg)
 				{
+					case WM_DESTROY:
+						RemovePropW(page_hwnd,HTTP_SERVER_RESET_SEED_PROPERTY);
+						break;
+
 					case WM_COMMAND:
 					
 						switch(LOWORD(((everything_plugin_options_page_proc_t *)data)->wParam))
 						{
 							case HTTP_SERVER_PLUGIN_ID_ALLOW_FILE_DOWNLOAD_TICKBOX:
 							case HTTP_SERVER_PLUGIN_ID_ENABLED_TICKBOX:
+							case HTTP_SERVER_PLUGIN_ID_SECURE_COOKIES_TICKBOX:
 							case HTTP_SERVER_PLUGIN_ID_LOGGING_ENABLED_TICKBOX:
 								http_server_update_options_page(page_hwnd);
 								http_server_enable_options_apply(data);
@@ -1512,6 +1543,13 @@ __declspec( dllexport) void * EVERYTHING_PLUGIN_API everything_plugin_proc(DWORD
 								break;
 
 							case HTTP_SERVER_PLUGIN_ID_RESTORE_DEFAULTS:
+
+								if (!SetPropW(page_hwnd,HTTP_SERVER_RESET_SEED_PROPERTY,(HANDLE)1))
+								{
+									MessageBoxW(page_hwnd,L"Could not prepare the settings reset.",L"HTTP Server",MB_OK|MB_ICONERROR);
+									break;
+								}
+								CheckDlgButton(page_hwnd,HTTP_SERVER_PLUGIN_ID_SECURE_COOKIES_TICKBOX,BST_UNCHECKED);
 
 								CheckDlgButton(page_hwnd,HTTP_SERVER_PLUGIN_ID_ENABLED_TICKBOX,BST_UNCHECKED);
 								CheckDlgButton(page_hwnd,HTTP_SERVER_PLUGIN_ID_LOGGING_ENABLED_TICKBOX,BST_CHECKED);
@@ -2108,9 +2146,24 @@ static void http_server_send_session_cookie(http_server_client_t *c)
 	if (c->new_session_cookie[0])
 	{
 		http_server_client_printf(c,(const everything_plugin_utf8_t *)
-			"Set-Cookie: " HTTP_SERVER_SESSION_COOKIE "=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%u%s\r\n",
-			c->new_session_cookie,(unsigned int)HTTP_SERVER_SESSION_SECONDS,c->https_cookie ? "; Secure" : "");
+			"Set-Cookie: %s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%u%s\r\n",
+			http_server_cookie_name,c->new_session_cookie,(unsigned int)HTTP_SERVER_SESSION_SECONDS,
+			(http_server_secure_cookies || c->https_cookie) ? "; Secure" : "");
 		SecureZeroMemory(c->new_session_cookie,sizeof(c->new_session_cookie));
+	}
+}
+
+/* Whitelisted requests can reach a protected response without supplying credentials. */
+static void http_server_send_cache_control(http_server_client_t *c,const char *anonymous_policy)
+{
+	const char *policy = anonymous_policy;
+	if (http_server_totp_enabled || *http_server_username || *http_server_password)
+	{
+		policy = "private, no-store";
+	}
+	if (policy)
+	{
+		http_server_client_printf(c,(const everything_plugin_utf8_t *)"Cache-Control: %s\r\n",policy);
 	}
 }
 
@@ -2121,7 +2174,7 @@ void http_server_error(http_server_client_t *c,int code,const everything_plugin_
 
 	http_server_client_printf(c,(const everything_plugin_utf8_t *)"HTTP/1.0 %d %s\r\n",code,desc);
 	http_server_send_session_cookie(c);
-	if (http_server_totp_enabled) http_server_client_printf(c,(const everything_plugin_utf8_t *)"Cache-Control: private, no-store\r\n");
+	http_server_send_cache_control(c,NULL);
 	if (code == 429)
 	{
 		http_server_client_printf(c,(const everything_plugin_utf8_t *)"Retry-After: %u\r\n",(unsigned int)HTTP_SERVER_LOGIN_WINDOW_SECONDS);
@@ -2277,14 +2330,7 @@ static void http_server_file_header(http_server_client_t *c,const everything_plu
 	http_server_format_time(&time_cbuf,&st);
 	http_server_client_printf(c,(const everything_plugin_utf8_t *)"Last-Modified: %s\r\n",time_cbuf.buf);
 	
-	if (http_server_totp_enabled)
-	{
-		http_server_client_printf(c,(const everything_plugin_utf8_t *)"Cache-Control: private, no-store\r\n");
-	}
-	else if (cache)
-	{
-		http_server_client_printf(c,(const everything_plugin_utf8_t *)"Cache-Control: private, max-age=3600\r\n");
-	}
+	http_server_send_cache_control(c,cache ? "private, max-age=3600" : NULL);
 
 	http_server_client_printf(c,(const everything_plugin_utf8_t *)"Connection: Close\r\n");
 	
@@ -2317,8 +2363,7 @@ static void http_server_client_send_header(http_server_client_t *c)
 	http_server_format_time(&time_cbuf,&st);
 	http_server_client_printf(c,(const everything_plugin_utf8_t *)"Date: %s\r\n",time_cbuf.buf);
 
-	http_server_client_printf(c,(const everything_plugin_utf8_t *)"Cache-Control: %s\r\n",
-		http_server_totp_enabled ? "private, no-store" : "no-cache");
+	http_server_send_cache_control(c,"no-cache");
 	http_server_client_printf(c,(const everything_plugin_utf8_t *)"Connection: Close\r\n");
 	
 	if (*http_server_header)
@@ -2747,7 +2792,7 @@ everything_plugin_debug_printf((const everything_plugin_utf8_t *)"send path %s\n
 	return ret;
 }
 
-static int http_server_check_authorization(const everything_plugin_utf8_t *base64,ULONGLONG *step)
+static int http_server_check_authorization(const everything_plugin_utf8_t *base64,ULONGLONG *step,int *matched_username)
 {
 	static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	const unsigned char *username = http_server_username;
@@ -2788,6 +2833,7 @@ static int http_server_check_authorization(const everything_plugin_utf8_t *base6
 			if (decoded == ':')
 			{
 				if (*username) return 0;
+				*matched_username = *http_server_username != 0;
 				got_colon = 1;
 			}
 			else if (*http_server_username)
@@ -2814,29 +2860,57 @@ static int http_server_check_authorization(const everything_plugin_utf8_t *base6
 }
 
 /* Return the HTTP status to send on failure. Authentication runs once per GET. */
-static int http_server_authenticate(http_server_client_t *c)
+static int http_server_authenticate(http_server_client_t *c,const everything_plugin_utf8_t **reason)
 {
 	ULONGLONG step = 0;
+	int matched_username = 0;
+	int issued;
+
+	*reason = (const everything_plugin_utf8_t *)"Unauthorized";
 	if (!http_server_totp_enabled && !*http_server_username && !*http_server_password) return 200;
 	if ((http_server_totp_enabled || (*http_server_username && *http_server_password)) &&
 		http_server_ip_allowlist(http_server_ip_whitelist,&c->peer)) return 200;
 
 	if (!http_server_totp_enabled)
 	{
-		return http_server_check_authorization(c->authorization,&step) ? 200 : 401;
+		return http_server_check_authorization(c->authorization,&step,&matched_username) ? 200 : 401;
 	}
 	if (http_server_session_valid(&c->peer,c->session_cookie)) return 200;
 	if (!c->authorization) return 401;
-	if (!http_server_login_allowed(&c->peer)) return 429;
-	if (http_server_check_authorization(c->authorization,&step) &&
-		http_server_session_issue(&c->peer,step,c->new_session_cookie)) return 200;
-	http_server_login_failed(&c->peer);
+	if (http_server_login_clock_rollback())
+	{
+		*reason = (const everything_plugin_utf8_t *)"TOTP login paused: check the server clock";
+		return 503;
+	}
+	if (!http_server_login_allowed(&c->peer))
+	{
+		*reason = (const everything_plugin_utf8_t *)"Too Many Requests";
+		return 429;
+	}
+	if (http_server_check_authorization(c->authorization,&step,&matched_username))
+	{
+		if (!http_server_init_cookie_name())
+		{
+			*reason = (const everything_plugin_utf8_t *)"TOTP session unavailable";
+			return 503;
+		}
+		issued = http_server_session_issue(&c->peer,http_server_totp_secret,step,c->new_session_cookie);
+		if (issued == 1) return 200;
+		if (issued < 0)
+		{
+			*reason = (const everything_plugin_utf8_t *)(issued == -2 ?
+				"TOTP login paused: check the server clock" : "TOTP session unavailable");
+			return 503;
+		}
+	}
+	http_server_login_failed(&c->peer,matched_username);
 	return 401;
 }
 
 static void http_server_read_cookie(http_server_client_t *c,const char *p)
 {
-	const size_t name_length = sizeof(HTTP_SERVER_SESSION_COOKIE "=") - 1;
+	size_t name_length = strlen(http_server_cookie_name);
+	if (!name_length) return;
 	while (*p)
 	{
 		const char *end;
@@ -2845,10 +2919,10 @@ static void http_server_read_cookie(http_server_client_t *c,const char *p)
 		next = strchr(p,';');
 		end = next ? next : p + strlen(p);
 		while (end > p && (end[-1] == ' ' || end[-1] == '\t')) end--;
-		if ((size_t)(end-p) == name_length + HTTP_SERVER_SESSION_TOKEN_LEN &&
-			!memcmp(p,HTTP_SERVER_SESSION_COOKIE "=",name_length))
+		if ((size_t)(end-p) == name_length + 1 + HTTP_SERVER_SESSION_TOKEN_LEN &&
+			!memcmp(p,http_server_cookie_name,name_length) && p[name_length] == '=')
 		{
-			memcpy(c->session_cookie,p+name_length,HTTP_SERVER_SESSION_TOKEN_LEN);
+			memcpy(c->session_cookie,p+name_length+1,HTTP_SERVER_SESSION_TOKEN_LEN);
 			c->session_cookie[HTTP_SERVER_SESSION_TOKEN_LEN] = 0;
 			return;
 		}
@@ -2971,12 +3045,13 @@ everything_plugin_debug_printf("content range start: %I64u, size: %I64u\n",c->co
 		{
 			if ((c->get) && (*c->get == '/'))
 			{
-				int status = http_server_authenticate(c);
+				const everything_plugin_utf8_t *reason;
+				int status = http_server_authenticate(c,&reason);
 				http_server_log(c,(const everything_plugin_utf8_t *)"GET %s\r\n",c->get);
 
 				if (status != 200)
 				{
-					http_server_error(c,status,(const everything_plugin_utf8_t *)(status == 429 ? "Too Many Requests" : "Unauthorized"));
+					http_server_error(c,status,reason);
 				}
 				else
 				{
@@ -5515,7 +5590,7 @@ static int http_server_validate_totp_options(HWND page_hwnd)
 	everything_plugin_os_get_dlg_text(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_SECRET_EDITBOX,&text);
 	key_size = http_server_totp_key(text.buf,key);
 	SecureZeroMemory(key,sizeof(key));
-	SecureZeroMemory(text.buf,text.len);
+	if (text.size) SecureZeroMemory(text.buf,text.len);
 	everything_plugin_utf8_buf_kill(&text);
 
 	if (!valid_username || !key_size)
@@ -5535,7 +5610,9 @@ static int http_server_validate_totp_options(HWND page_hwnd)
 static int http_server_save_auth_options(HWND page_hwnd,int server_enabled)
 {
 	everything_plugin_utf8_buf_t username,password,secret,whitelist;
-	int totp_enabled,secret_changed,policy_changed;
+	unsigned char *new_plain = NULL, *new_stored = NULL;
+	ULONGLONG verified_step = 0;
+	int totp_enabled,secure_cookies,secret_changed,key_changed,policy_changed;
 	int saved = 0;
 
 	everything_plugin_utf8_buf_init(&username);
@@ -5547,8 +5624,16 @@ static int http_server_save_auth_options(HWND page_hwnd,int server_enabled)
 	everything_plugin_os_get_dlg_text(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_SECRET_EDITBOX,&secret);
 	everything_plugin_os_get_dlg_text(page_hwnd,HTTP_SERVER_PLUGIN_ID_ALLOWLIST_EDITBOX,&whitelist);
 
+	secure_cookies = IsDlgButtonChecked(page_hwnd,HTTP_SERVER_PLUGIN_ID_SECURE_COOKIES_TICKBOX) == BST_CHECKED;
 	totp_enabled = IsDlgButtonChecked(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_TICKBOX) == BST_CHECKED;
 	secret_changed = everything_plugin_utf8_string_compare(secret.buf,http_server_totp_secret) != 0;
+	/* An unreadable DPAPI envelope has no editable plaintext. Preserve it
+	 * on ordinary Apply and erase it when the user applies Restore Defaults. */
+	if (!*secret.buf && *http_server_stored_seed && GetPropW(page_hwnd,HTTP_SERVER_RESET_SEED_PROPERTY))
+	{
+		secret_changed = 1;
+	}
+	key_changed = secret_changed && !http_server_totp_same_key(secret.buf,http_server_totp_secret);
 	if (!http_server_ip_allowlist(whitelist.buf,NULL))
 	{
 		MessageBoxW(page_hwnd,L"Enter IPv4 or IPv6 addresses, CIDR blocks, or IPv4 ranges such as 192.0.2.[1,5,100-254]/24.",L"HTTP Server",MB_OK|MB_ICONWARNING);
@@ -5558,7 +5643,7 @@ static int http_server_save_auth_options(HWND page_hwnd,int server_enabled)
 	if (totp_enabled && (!http_server_totp_enabled || secret_changed || server_enabled))
 	{
 		if (!http_server_validate_totp_options(page_hwnd)) goto done;
-		if (!http_server_totp_enabled || secret_changed)
+		if (!http_server_totp_enabled || key_changed)
 		{
 			WCHAR code[8];
 			unsigned int value = 0;
@@ -5569,7 +5654,7 @@ static int http_server_save_auth_options(HWND page_hwnd,int server_enabled)
 				value = value * 10 + (code[i] - L'0');
 			}
 			SecureZeroMemory(code,sizeof(code));
-			if (length != 6 || i != 6 || !http_server_totp_verify(secret.buf,value))
+			if (length != 6 || i != 6 || !http_server_totp_match(secret.buf,value,&verified_step))
 			{
 				MessageBoxW(page_hwnd,L"Enter the current six-digit code from the authenticator using this secret.",L"HTTP Server",MB_OK|MB_ICONWARNING);
 				goto done;
@@ -5584,14 +5669,33 @@ static int http_server_save_auth_options(HWND page_hwnd,int server_enabled)
 		goto done;
 	}
 
-	policy_changed = totp_enabled != http_server_totp_enabled || secret_changed ||
+	policy_changed = totp_enabled != http_server_totp_enabled || secure_cookies != http_server_secure_cookies || key_changed ||
 		everything_plugin_utf8_string_compare(username.buf,http_server_username) ||
 		everything_plugin_utf8_string_compare(whitelist.buf,http_server_ip_whitelist) ||
 		(!totp_enabled && everything_plugin_utf8_string_compare(password.buf,http_server_password));
-	if (secret_changed && !http_server_store_totp_secret(secret.buf))
+	if (secret_changed && !http_server_prepare_totp_secret(secret.buf,&new_plain,&new_stored))
 	{
 		MessageBoxW(page_hwnd,L"Windows could not protect the TOTP secret. Your previous authentication settings are still in effect.",L"HTTP Server",MB_OK|MB_ICONERROR);
 		goto done;
+	}
+
+	if (verified_step)
+	{
+		int claimed = http_server_login_clock_rekey(secret.buf,verified_step);
+		if (claimed != 1)
+		{
+			const WCHAR *message = L"Wait for a fresh authenticator code, then apply again.";
+			if (claimed == -1) message = L"Windows could not save the replay protection state. Check access to your Windows profile and try again.";
+			if (claimed == -2) message = L"The clock is behind a previously used code. Correct the system clock or enroll a different secret.";
+			MessageBoxW(page_hwnd,message,L"HTTP Server",MB_OK|MB_ICONWARNING);
+			goto done;
+		}
+	}
+	if (secret_changed)
+	{
+		http_server_commit_totp_secret(new_plain,new_stored);
+		new_plain = NULL;
+		new_stored = NULL;
 	}
 
 	http_server_username = everything_plugin_utf8_string_realloc_utf8_string(http_server_username,username.buf);
@@ -5604,14 +5708,18 @@ static int http_server_save_auth_options(HWND page_hwnd,int server_enabled)
 	{
 		everything_plugin_os_set_dlg_text(page_hwnd,HTTP_SERVER_PLUGIN_ID_PASSWORD_EDITBOX,http_server_password);
 	}
+	http_server_secure_cookies = secure_cookies;
+	RemovePropW(page_hwnd,HTTP_SERVER_RESET_SEED_PROPERTY);
 	http_server_totp_enabled = totp_enabled;
 	if (policy_changed) http_server_sessions_reset();
 	SetDlgItemTextW(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_CODE_EDITBOX,L"");
 	saved = 1;
 
 done:
-	SecureZeroMemory(password.buf,password.len);
-	SecureZeroMemory(secret.buf,secret.len);
+	http_server_free_secret(new_plain);
+	http_server_free_secret(new_stored);
+	if (password.size) SecureZeroMemory(password.buf,password.len);
+	if (secret.size) SecureZeroMemory(secret.buf,secret.len);
 	everything_plugin_utf8_buf_kill(&whitelist);
 	everything_plugin_utf8_buf_kill(&secret);
 	everything_plugin_utf8_buf_kill(&password);
@@ -5654,6 +5762,7 @@ static void http_server_update_options_page(HWND page_hwnd)
 	everything_plugin_os_enable_or_disable_dlg_item(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_SECRET_EDITBOX,is_enabled);
 	everything_plugin_os_enable_or_disable_dlg_item(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_CODE_STATIC,is_enabled && totp_enabled);
 	everything_plugin_os_enable_or_disable_dlg_item(page_hwnd,HTTP_SERVER_PLUGIN_ID_TOTP_CODE_EDITBOX,is_enabled && totp_enabled);
+	everything_plugin_os_enable_or_disable_dlg_item(page_hwnd,HTTP_SERVER_PLUGIN_ID_SECURE_COOKIES_TICKBOX,is_enabled);
 	everything_plugin_os_enable_or_disable_dlg_item(page_hwnd,HTTP_SERVER_PLUGIN_ID_BINDINGS_STATIC,is_enabled);
 	everything_plugin_os_enable_or_disable_dlg_item(page_hwnd,HTTP_SERVER_PLUGIN_ID_BINDINGS_EDITBOX,is_enabled);
 	
