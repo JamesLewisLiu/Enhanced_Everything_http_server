@@ -99,6 +99,12 @@ enum
 #define _WIN32_IE 0x0501
 #define _WIN32_WINNT 0x0501
 #define WIN32_LEAN_AND_MEAN
+#ifdef _MSC_VER
+#include <sdkddkver.h>
+#ifndef NTDDI_WIN10_VB
+#error The HTTP Server plugin requires Windows SDK 10.0.19041.0 or later.
+#endif
+#endif
 
 #include <winsock2.h>
 #include <ws2tcpip.h>

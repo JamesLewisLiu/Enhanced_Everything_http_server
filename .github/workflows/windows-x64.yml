@@ -12,7 +12,7 @@ jobs:
   build-and-test:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -31,7 +31,7 @@ jobs:
           )
 
       - name: Upload the tested x64 build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: everything-http-server-x64
           path: vs2019/x64/Release/http_server64.dll
