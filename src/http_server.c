@@ -5791,6 +5791,7 @@ static int http_server_save_auth_options(HWND page_hwnd,int server_enabled)
 	ULONGLONG verified_step = 0;
 	int totp_enabled,secure_cookies,secret_changed,key_changed,policy_changed;
 	int saved = 0;
+	int open_access = 0;
 
 	everything_plugin_utf8_buf_init(&username);
 	everything_plugin_utf8_buf_init(&password);
@@ -5848,8 +5849,9 @@ static int http_server_save_auth_options(HWND page_hwnd,int server_enabled)
 	/* Restore Defaults intentionally clears credentials while the server is off. */
 	if (http_server_totp_enabled && !totp_enabled && !*password.buf && (server_enabled || *username.buf))
 	{
-		MessageBoxW(page_hwnd,L"Set a server password before switching from TOTP to password authentication.",L"HTTP Server",MB_OK|MB_ICONWARNING);
-		goto done;
+		if (MessageBoxW(page_hwnd,L"\u5173\u95ed TOTP \u5e76\u6e05\u9664\u7528\u6237\u540d\u540e\uff0c\u6240\u6709\u80fd\u8fde\u63a5\u5230 HTTP \u670d\u52a1\u5668\u7684\u8bbe\u5907\uff08\u5305\u62ec\u767d\u540d\u5355\u4ee5\u5916\u7684\u8bbe\u5907\uff09\u90fd\u53ef\u4ee5\u514d\u8ba4\u8bc1\u8bbf\u95ee\u3002\u662f\u5426\u5168\u90e8\u653e\u5f00\uff1f",L"HTTP Server",
+			MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2) != IDYES) goto done;
+		open_access = 1;
 	}
 
 	policy_changed = totp_enabled != http_server_totp_enabled || secure_cookies != http_server_secure_cookies || key_changed ||
@@ -5881,7 +5883,8 @@ static int http_server_save_auth_options(HWND page_hwnd,int server_enabled)
 		new_stored = NULL;
 	}
 
-	http_server_username = everything_plugin_utf8_string_realloc_utf8_string(http_server_username,username.buf);
+	http_server_username = everything_plugin_utf8_string_realloc_utf8_string(http_server_username,open_access ? (const everything_plugin_utf8_t *)"" : username.buf);
+	if (open_access) SetDlgItemTextW(page_hwnd,HTTP_SERVER_PLUGIN_ID_USERNAME_EDITBOX,L"");
 	http_server_ip_whitelist = everything_plugin_utf8_string_realloc_utf8_string(http_server_ip_whitelist,whitelist.buf);
 	if (!totp_enabled)
 	{

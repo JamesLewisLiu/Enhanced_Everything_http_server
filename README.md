@@ -179,6 +179,9 @@ To enable TOTP on Windows 10 or later:
    apply. The same verification is required when replacing the secret. While
    TOTP is enabled the password field is disabled. To switch a running server
    back to password authentication, supply or retain a nonempty password.
+   With the password empty, choose **Yes** to clear the username and allow
+   anonymous access from every reachable IP, including outside the whitelist.
+   **No** keeps the current authentication settings.
 3. Outside the whitelist, enter the username and a current authenticator code
    in the browser's Basic login prompt. Each successful login consumes a time
    step. The server accepts one adjacent step on either side for clock skew.

@@ -21,9 +21,20 @@ static void fixed_time(FILETIME *now)
 }
 struct sorted_list_s;
 
+static int open_answer = IDNO;
+static unsigned int confirmations;
+
 static int WINAPI capture_warning(HWND parent,LPCWSTR message,LPCWSTR title,UINT type)
 {
 	(void)parent; (void)message; (void)title; (void)type;
+	if ((type & MB_TYPEMASK) == MB_YESNO)
+	{
+		if ((type & MB_DEFMASK) != MB_DEFBUTTON2) abort();
+		confirmations++;
+		if (open_answer == IDYES) return IDYES;
+		warnings++;
+		return IDNO;
+	}
 	warnings++;
 	return IDOK;
 }
@@ -243,10 +254,17 @@ int main(void)
 	apply(page,0);
 	CHECK(http_server_totp_enabled && !strcmp((const char *)http_server_password,"saved"));
 
+	CHECK(confirmations == 1);
+	open_answer = IDYES;
+	CHECK(SetDlgItemTextA(page,HTTP_SERVER_PLUGIN_ID_ALLOWLIST_EDITBOX,"127.0.0.1"));
+	apply(page,1);
+	CHECK(confirmations == 2 && !http_server_totp_enabled && !*http_server_username && !*http_server_password);
+	CHECK(!strcmp((const char *)http_server_ip_whitelist,"127.0.0.1"));
+	CHECK(GetWindowTextLengthW(GetDlgItem(page,HTTP_SERVER_PLUGIN_ID_USERNAME_EDITBOX)) == 0);
 	CHECK(SetDlgItemTextA(page,HTTP_SERVER_PLUGIN_ID_PASSWORD_EDITBOX,"saved"));
 	CHECK(SetDlgItemTextA(page,HTTP_SERVER_PLUGIN_ID_USERNAME_EDITBOX,"bad:name"));
 	apply(page,0);
-	CHECK(!strcmp((const char *)http_server_username,"alice"));
+	CHECK(!*http_server_username);
 	CHECK(SetDlgItemTextA(page,HTTP_SERVER_PLUGIN_ID_USERNAME_EDITBOX,"alice"));
 	apply(page,1);
 	CHECK(!http_server_totp_enabled && !strcmp((const char *)http_server_password,"saved"));
